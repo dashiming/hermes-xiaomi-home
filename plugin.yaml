@@ -1,0 +1,31 @@
+name: xiaomi-home
+label: Xiaomi Home (LAN)
+kind: standalone
+version: 0.1.0
+author: dashiming
+license: Apache-2.0
+description: >
+  Native Xiaomi Smart Home integration for Hermes Agent: direct LAN control of
+  Mi Home devices (MIoT spec over the python-miio legacy transport) with
+  user-imported device tokens — no Home Assistant, no cloud required at
+  runtime. List imported devices with optional health checks, read MIoT
+  properties, write MIoT properties (confirmation-first), and get whitelisted
+  device info snapshots. Complements the xiaoai-speaker plugin for voice
+  interaction; unofficial, not affiliated with Xiaomi.
+requires_hermes: ">=0.21.5"
+provides_tools:
+  - xiaomi_devices
+  - xiaomi_get_props
+  - xiaomi_set_props
+  - xiaomi_device_info
+provides_hooks: []
+requires_env: []
+python_dependencies:
+  - "python-miio>=0.5.12"
+config_schema:
+  xiaomi_devices_json:
+    type: secret
+    env: XIAOMI_DEVICES_JSON
+    label: "Xiaomi devices JSON"
+    description: "JSON array of imported devices: [{\"name\":...,\"did\":...,\"token\":...,\"ip\":...,\"model\":...}] — obtain tokens via your own tools; this plugin never extracts tokens from other apps"
+    required: false

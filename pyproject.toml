@@ -1,0 +1,15 @@
+[project]
+name = "hermes-xiaomi-home"
+version = "0.1.0"
+description = "Direct LAN control of Xiaomi Mi Home devices from Hermes Agent — community plugin"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "dashiming" }]
+requires-python = ">=3.10"
+dependencies = ["python-miio>=0.5.12"]
+
+[project.urls]
+Homepage = "https://github.com/dashiming/hermes-xiaomi-home"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
