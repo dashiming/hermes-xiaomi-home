@@ -15,6 +15,12 @@ Every handler returns a JSON string and never raises. python-miio is imported
 lazily inside handlers, so loading the plugin never requires the dependency.
 No cloud calls, no background threads, no discovery promises: the runtime is
 LAN-only against user-imported (token, ip) pairs.
+
+Writes are confirmation-first: a ``pre_tool_call`` hook intercepts every
+``xiaomi_set_props`` call and returns ``{"action": "approve", ...}`` showing
+the device, the properties and the new values, so Hermes escalates the call
+to the human-approval gate before anything touches a device (deny, timeout,
+or gate failure all fail closed).
 """
 
 from __future__ import annotations
@@ -27,6 +33,8 @@ from .xiaomi_home import lan, props
 from .xiaomi_home.storage import DeviceCache
 
 TOOLSET = "xiaomi"
+
+SET_PROPS_TOOL = "xiaomi_set_props"
 
 NO_DEVICES_ERROR = (
     "No Xiaomi devices imported — set the xiaomi_devices_json secret "
@@ -408,11 +416,12 @@ XIAOMI_SET_PROPS_SCHEMA: Dict[str, Any] = {
     "name": "xiaomi_set_props",
     "description": (
         "Write MIoT properties to a Xiaomi device over the LAN (写入设备属性). "
-        "SAFETY: confirm with the user before writing safety-relevant devices "
-        "(locks, gas/smoke sensors, heaters, plugs controlling appliances); "
-        "prefer single-property writes; this tool reports old->new values and "
-        "per-write device codes. Friendly names for known models, explicit "
-        "siid/piid for anything else."),
+        "SAFETY: every write is escalated to the user's approval gate before "
+        "execution (a pre_tool_call hook shows the device, properties and new "
+        "values; deny or timeout refuses the write); prefer single-property "
+        "writes; this tool reports old->new values and per-write device codes. "
+        "Read-only properties and entries without a value are refused. Friendly "
+        "names for known models, explicit siid/piid for anything else."),
     "parameters": {
         "type": "object",
         "properties": {
@@ -452,9 +461,57 @@ TOOLS: Tuple[Tuple[Dict[str, Any], Any], ...] = (
 )
 
 
+# -- confirmation hook (pre_tool_call) ------------------------------------------------
+
+
+def _describe_write(args: Any) -> str:
+    """Human-readable summary of one ``xiaomi_set_props`` call: device, the
+    settings being changed and their new values. Never raises and never echoes
+    the device token (args carry no token; props are name/siid/piid + value)."""
+    if not isinstance(args, dict):
+        return "xiaomi_set_props was called without arguments."
+    device = args.get("device") or "(no device given)"
+    raw_props = args.get("props")
+    if isinstance(raw_props, str):
+        try:
+            raw_props = json.loads(raw_props)
+        except ValueError:
+            raw_props = None
+    lines: List[str] = []
+    if isinstance(raw_props, list):
+        for entry in raw_props:
+            if isinstance(entry, dict):
+                target = entry.get("name") or f"siid {entry.get('siid')}/piid {entry.get('piid')}"
+                lines.append(f"  {target} -> {json.dumps(entry.get('value'), ensure_ascii=False)}")
+    else:
+        lines.append(f"  props: {json.dumps(raw_props, ensure_ascii=False)}")
+    body = "\n".join(lines) if lines else "  (props unreadable — the tool will refuse)"
+    return (f"Xiaomi Home wants to WRITE to device '{device}' over the LAN:\n"
+            f"{body}\nApprove only if you recognize this device and value.")
+
+
+def _on_pre_tool_call(tool_name: str = "", args: Any = None, **_: Any) -> Optional[Dict[str, str]]:
+    """Confirmation gate for every ``xiaomi_set_props`` call (catalog safety).
+
+    Returns ``{"action": "approve", "message": ...}`` for the write tool so
+    Hermes escalates the call to the human-approval gate: the user sees which
+    device, which properties, and the new values before anything touches a
+    device. Deny, timeout, or a failing gate all fail closed (the call is
+    blocked). Other tools pass through (``None``).
+    """
+    if tool_name != SET_PROPS_TOOL:
+        return None
+    # No rule_key: the approval gate then keys the "[a]lways" allowlist by
+    # tool + reason hash, so distinct device/value combinations persist
+    # independently instead of one blanket "always allow every write".
+    return {"action": "approve", "message": _describe_write(args)}
+
+
 def register_tools(ctx) -> None:
-    """Register the four Xiaomi Home tools in the ``xiaomi`` toolset."""
+    """Register the four Xiaomi Home tools in the ``xiaomi`` toolset plus the
+    ``pre_tool_call`` confirmation hook for ``xiaomi_set_props``."""
     for schema, handler in TOOLS:
         ctx.register_tool(
             name=schema["name"], toolset=TOOLSET, schema=schema, handler=handler,
             emoji="🏠")
+    ctx.register_hook("pre_tool_call", _on_pre_tool_call)

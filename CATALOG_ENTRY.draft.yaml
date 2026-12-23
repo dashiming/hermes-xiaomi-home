@@ -3,7 +3,7 @@ repo: https://github.com/dashiming/hermes-xiaomi-home
 sha: "0000000000000000000000000000000000000000"  # placeholder — orchestrator fills the real 40-char SHA at publish time
 version: "0.1.0"
 title: Xiaomi Home (LAN)
-description: "Native Xiaomi Smart Home integration for Hermes Agent: direct LAN control of Mi Home devices (MIoT spec over the python-miio legacy transport) with user-imported device tokens — no Home Assistant, no cloud required at runtime. List imported devices with optional health checks, read MIoT properties, write MIoT properties (confirmation-first, old→new reporting), and get whitelisted device info snapshots. Requires python-miio (declared dependency). Complements the xiaoai-speaker plugin (catalog PR #174436) for voice interaction. Disclosure — unofficial Xiaomi client, not affiliated with Xiaomi: talks only to user-imported devices on the local LAN; device tokens are held by Hermes as config secrets and are never logged, cached, or echoed; the miIO.info reply echoes the token and is discarded outside a strict whitelist; no telemetry, no background processes, no self-update, no cloud API calls at runtime; derived from the xiaoai-speaker plugin architecture; Xiaomi may change or block the LAN protocol without notice."
+description: "Native Xiaomi Smart Home integration for Hermes Agent: direct LAN control of Mi Home devices (MIoT spec over the python-miio legacy transport) with user-imported device tokens — no Home Assistant, no cloud required at runtime. List imported devices with optional health checks, read MIoT properties, write MIoT properties (every write is escalated to the user's approval gate via a pre_tool_call hook; old→new reporting), and get whitelisted device info snapshots. Requires python-miio (declared dependency). Complements the xiaoai-speaker plugin (catalog PR #174436) for voice interaction. Disclosure — unofficial Xiaomi client, not affiliated with Xiaomi: talks only to user-imported devices on the local LAN; device tokens are held by Hermes as config secrets and are never logged, cached, or echoed; the miIO.info reply echoes the token and is discarded outside a strict whitelist; no telemetry, no background processes, no self-update, no cloud API calls at runtime; derived from the xiaoai-speaker plugin architecture; Xiaomi may change or block the LAN protocol without notice."
 maintainer: dashiming
 tier: community
 category: tools
@@ -22,6 +22,7 @@ capabilities:
     - xiaomi_get_props
     - xiaomi_set_props
     - xiaomi_device_info
-  provides_hooks: []
+  provides_hooks:
+    - pre_tool_call
   provides_middleware: []
   requires_env: []

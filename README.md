@@ -12,7 +12,7 @@ Four tools in the `xiaomi` toolset:
 |---|---|
 | `xiaomi_devices` | List the devices you imported; optional `health_check` probes each device over LAN (miIO.info) and reports online/latency/firmware — whitelisted fields only. |
 | `xiaomi_get_props` | Read MIoT properties (read-only). Friendly names for known models (e.g. `on`, `voltage`), explicit `siid`/`piid` for anything else. |
-| `xiaomi_set_props` | Write MIoT properties. Confirmation-first by design (see Safety), reports old→new values and per-write device codes. |
+| `xiaomi_set_props` | Write MIoT properties. Every write is escalated to your approval gate before execution (see Safety); reports old→new values and per-write device codes. |
 | `xiaomi_device_info` | Whitelisted miIO.info snapshot (model, firmware versions, measured latency) for troubleshooting LAN reachability. |
 
 ## Requirements
@@ -44,7 +44,7 @@ Obtain device tokens + LAN IPs **via your own tools** (for example, your own Hom
 
 Field notes:
 
-- `name` — any label you like; tools accept it (case-insensitive, unique substring allowed).
+- `name` — any label you like; tools accept it (case-insensitive, **exact** match — partial names are rejected so a write can never hit a device you did not name).
 - `did` — numeric device id (as a string or number).
 - `token` — the 32-hex-char MIoT token. Held by Hermes as a config secret; read only via `agent.secret_scope.get_secret`. **Tokens are never written to the plugin data dir, never logged, and never echoed in errors.** (The device echoes the token in its miIO.info reply; this plugin discards everything outside a strict whitelist.)
 - `ip` — the device's LAN address. IPs change with DHCP leases; re-import with an updated IP when a device moves.
@@ -67,9 +67,9 @@ Each prop entry is either `{"name": "on"}` (friendly name, known models only) or
 Known-model map for `chuangmi.plug.212a01` (field-verified): `on` (2:1, rw), `temperature` (2:6), `indicator_light_on` (3:1), `on_duration` (4:1), `off_duration` (4:2), `countdown` (4:3), `task_switch` (4:4), `switch_toggle` (4:6), `power_consumption` (5:1), `electric_current` (5:2), `voltage` (5:3), `electric_power` (5:6), `surge_power` (5:7), `switch_event` (6:1, notify), `power_enable` (7:1), `over_power` (7:2), `over_power_limit` (8:1, notify).
 
 ### `xiaomi_set_props`
-Params: `device`, `props` (array of `{"name"|"siid"+"piid", "value"}`).
+Params: `device` (exact name or did), `props` (array of `{"name"|"siid"+"piid", "value"}`).
 
-**Safety:** confirm with the user before writing safety-relevant devices (locks, gas/smoke sensors, heaters, plugs controlling appliances). Prefer single-property writes — this tool sends each write as its own single-property RPC. The report shows `old → new` per property plus the device's acceptance `code`.
+**Safety:** every `xiaomi_set_props` call passes a `pre_tool_call` hook that returns `{"action": "approve", "message": ...}` — Hermes escalates the call to the **human-approval gate** before execution, showing which device, which properties, and the new values. Denying, timing out, or an approval-gate failure refuses the write (fail closed). The tool additionally refuses entries without a `value` and read-only/notify-only properties, and it resolves devices by exact name or did only — a partial name never matches. Prefer single-property writes — this tool sends each write as its own single-property RPC. The report shows `old → new` per property plus the device's acceptance `code`.
 
 ### `xiaomi_device_info`
 Params: `device`.
@@ -105,7 +105,7 @@ If you obtain tokens via the Home Assistant xiaomi_home cloud API yourself, thes
 
 ## 中文简介
 
-xiaomi-home 是 Hermes Agent 的小米米家直控插件：通过局域网（MIoT 协议，python-miio 传输）直接读取和控制米家设备，设备 token 由用户自行导入，运行时不需要云端、不需要 Home Assistant。语音/音箱功能请使用配套的 xiaoai-speaker 插件。本插件为非官方项目，与小米公司无关。
+xiaomi-home 是 Hermes Agent 的小米米家直控插件：通过局域网（MIoT 协议，python-miio 传输）直接读取和控制米家设备，设备 token 由用户自行导入，运行时不需要云端、不需要 Home Assistant。**所有写入操作（xiaomi_set_props）都会先通过 pre_tool_call hook 升级到用户审批门控**：展示目标设备、要改的属性和新值，用户批准后才执行，拒绝或超时则拒绝写入；只读属性和缺少 value 的写入一律拒绝，设备名或 did 必须精确匹配。语音/音箱功能请使用配套的 xiaoai-speaker 插件。本插件为非官方项目，与小米公司无关。
 
 ## License
 

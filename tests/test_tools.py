@@ -7,6 +7,8 @@ conftest's miio stub + local fixtures); no test touches the network.
 from __future__ import annotations
 
 import json
+import sys
+import types
 
 import pytest
 
@@ -75,11 +77,15 @@ def fake_transport(monkeypatch):
 class RecordingContext:
     def __init__(self):
         self.registered = []
+        self.hooks = []
 
     def register_tool(self, name, toolset=None, schema=None, handler=None,
                       check_fn=None, emoji=None):
         self.registered.append({"name": name, "toolset": toolset, "schema": schema,
                                 "handler": handler, "check_fn": check_fn})
+
+    def register_hook(self, hook_name, callback, **kwargs):
+        self.hooks.append((hook_name, callback))
 
 
 def test_register_four_tools(plugin_module):
@@ -94,6 +100,13 @@ def test_register_four_tools(plugin_module):
         assert entry["schema"]["name"] == entry["name"]
 
 
+def test_register_pre_tool_call_hook(plugin_module):
+    """The confirmation hook is registered alongside the tools."""
+    ctx = RecordingContext()
+    plugin_module.register(ctx)
+    assert ctx.hooks == [("pre_tool_call", tools._on_pre_tool_call)]
+
+
 def test_every_tool_schema_uses_parameters_key():
     """Hermes reads only ``parameters`` (tools/registry.py) — no input_schema."""
     for schema, _handler in tools.TOOLS:
@@ -101,6 +114,18 @@ def test_every_tool_schema_uses_parameters_key():
         assert "input_schema" not in schema, schema["name"]
         assert isinstance(schema["parameters"], dict)
         assert schema["parameters"]["type"] == "object"
+
+
+def test_manifest_declares_provided_hook():
+    """plugin.yaml provides_hooks must list the hook the plugin registers."""
+    import re
+    from pathlib import Path
+    text = (Path(__file__).resolve().parents[1] / "plugin.yaml").read_text(encoding="utf-8")
+    match = re.search(r"provides_hooks:\n((?:\s+-\s+\S+\n)+)", text)
+    assert match, "provides_hooks block not found in plugin.yaml"
+    declared = [line.strip()[2:].strip().strip('"\'') for line in
+                match.group(1).strip().splitlines()]
+    assert declared == ["pre_tool_call"]
 
 
 def test_manifest_provides_tools_matches_schemas():
@@ -267,6 +292,109 @@ def test_get_props_missing_device_errors(configured, fake_transport):
     result = json.loads(tools._handle_get_props(
         {"device": "Ghost", "props": [{"name": "on"}]}))
     assert "no imported device" in result["error"]
+
+
+# -- pre_tool_call confirmation hook -------------------------------------------------
+
+def test_hook_approves_set_props_with_device_and_values():
+    """approve directive: device, property and new value shown to the gate."""
+    directive = tools._on_pre_tool_call(
+        tool_name="xiaomi_set_props",
+        args={"device": "Bedroom Plug", "props": [{"name": "on", "value": False}]})
+    assert directive is not None
+    assert directive["action"] == "approve"
+    message = directive["message"]
+    assert "Bedroom Plug" in message
+    assert "on" in message
+    assert "false" in message  # JSON-rendered new value
+    assert "Xiaomi" in message
+
+
+def test_hook_approve_handles_string_props_and_missing_value():
+    directive = tools._on_pre_tool_call(
+        tool_name="xiaomi_set_props",
+        args={"device": "Air Purifier",
+              "props": '[{"siid":1,"piid":2,"value":800}]'})
+    assert directive["action"] == "approve"
+    assert "siid 1/piid 2" in directive["message"]
+    assert "800" in directive["message"]
+    # A value-less entry still reaches the gate; the handler refuses it.
+    directive = tools._on_pre_tool_call(
+        tool_name="xiaomi_set_props", args={"device": "x", "props": [{"name": "on"}]})
+    assert directive["action"] == "approve"
+
+
+def test_hook_lets_other_tools_through():
+    for name in ("xiaomi_devices", "xiaomi_get_props", "xiaomi_device_info",
+                 "terminal", ""):
+        assert tools._on_pre_tool_call(tool_name=name, args={}) is None
+
+
+def test_hook_tolerates_malformed_args():
+    """Never raises — a hook failure must not break the dispatch path."""
+    for args in (None, {}, "not a dict", {"device": None},
+                 {"props": "broken json"}, {"props": [{"name": "on"}]}):
+        directive = tools._on_pre_tool_call(tool_name="xiaomi_set_props", args=args)
+        assert directive["action"] == "approve"
+
+
+def test_hook_callback_accepts_hook_kwargs():
+    """Hermes dispatches pre_tool_call with task/session ids — the callback
+    must tolerate them (and return the approve directive)."""
+    directive = tools._on_pre_tool_call(
+        tool_name="xiaomi_set_props", args={"device": "Bedroom Plug",
+                                            "props": [{"name": "on", "value": True}]},
+        task_id="t1", session_id="s1", tool_call_id="c1", turn_id="r1")
+    assert directive["action"] == "approve"
+
+
+def _stub_approval_gate(monkeypatch, approved, message=""):
+    """Install stub ``approval.gate`` / ``approval.context`` modules so the
+    dispatch test never needs the real gate (fully offline)."""
+    gate_module = types.ModuleType("approval.gate")
+    gate_module.request_tool_approval = lambda *a, **k: {
+        "approved": approved, "message": message}
+    approval_package = types.ModuleType("approval")
+    approval_package.gate = gate_module
+    monkeypatch.setitem(sys.modules, "approval", approval_package)
+    monkeypatch.setitem(sys.modules, "approval.gate", gate_module)
+    context_module = types.ModuleType("approval.context")
+    context_module.set_current_observability_context = lambda **k: None
+    context_module.reset_current_observability_context = lambda tokens: None
+    monkeypatch.setitem(sys.modules, "approval.context", context_module)
+
+
+def _dispatch_xiaomi_set_props(monkeypatch):
+    """Register the plugin's hook in a live PluginManager and dispatch one
+    ``xiaomi_set_props`` call through the real Hermes directive resolver."""
+    plugins = pytest.importorskip("hermes_cli.plugins")  # optional: Hermes core
+    manager = plugins.get_plugin_manager()
+    manager._hooks.setdefault("pre_tool_call", []).append(tools._on_pre_tool_call)
+    try:
+        return plugins._dispatch_pre_tool_call_hooks(
+            "xiaomi_set_props",
+            {"device": "Bedroom Plug", "props": [{"name": "on", "value": False}]})
+    finally:
+        manager._hooks["pre_tool_call"].remove(tools._on_pre_tool_call)
+
+
+def test_hook_approval_denial_blocks_the_write(monkeypatch):
+    """Deny path, end-to-end through the real Hermes directive dispatcher:
+    the hook's ``approve`` directive is escalated to the approval gate; when
+    the gate denies, the call is blocked (fail closed) and never reaches the
+    handler."""
+    _stub_approval_gate(monkeypatch, approved=False, message="user denied the write")
+    block_message, _modified = _dispatch_xiaomi_set_props(monkeypatch)
+    assert block_message is not None  # denied → blocked, not executed
+    assert "denied" in block_message
+
+
+def test_hook_approval_grant_lets_the_write_through(monkeypatch):
+    """Approve path: when the gate approves, the directive resolves to no
+    block message and the call proceeds to the handler."""
+    _stub_approval_gate(monkeypatch, approved=True)
+    block_message, _modified = _dispatch_xiaomi_set_props(monkeypatch)
+    assert block_message is None  # approved → proceed
 
 
 def test_set_props_reports_old_and_new(configured, fake_transport):
