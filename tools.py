@@ -340,7 +340,7 @@ XIAOMI_DEVICES_SCHEMA: Dict[str, Any] = {
         "capability description. With health_check=true, probes each device "
         "over LAN (miIO.info) and reports online/latency/firmware — whitelisted "
         "fields only, tokens and uids are never shown."),
-    "input_schema": {
+    "parameters": {
         "type": "object",
         "properties": {
             "health_check": {
@@ -360,7 +360,7 @@ XIAOMI_GET_PROPS_SCHEMA: Dict[str, Any] = {
         "(code 0 = success). Friendly names work for known models (e.g. "
         "chuangmi.plug.212a01: on, voltage, electric_power, temperature); any "
         "model accepts explicit siid/piid."),
-    "input_schema": {
+    "parameters": {
         "type": "object",
         "properties": {
             "device": DEVICE_REF_PROPERTY,
@@ -379,7 +379,7 @@ XIAOMI_SET_PROPS_SCHEMA: Dict[str, Any] = {
         "prefer single-property writes; this tool reports old->new values and "
         "per-write device codes. Friendly names for known models, explicit "
         "siid/piid for anything else."),
-    "input_schema": {
+    "parameters": {
         "type": "object",
         "properties": {
             "device": DEVICE_REF_PROPERTY,
@@ -402,7 +402,7 @@ XIAOMI_DEVICE_INFO_SCHEMA: Dict[str, Any] = {
         "miio version, measured latency) for one imported device — for "
         "troubleshooting LAN reachability. The raw reply echoes the device "
         "token and is discarded; only whitelisted fields are returned."),
-    "input_schema": {
+    "parameters": {
         "type": "object",
         "properties": {"device": DEVICE_REF_PROPERTY},
         "required": ["device"],

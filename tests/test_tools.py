@@ -94,6 +94,15 @@ def test_register_four_tools(plugin_module):
         assert entry["schema"]["name"] == entry["name"]
 
 
+def test_every_tool_schema_uses_parameters_key():
+    """Hermes reads only ``parameters`` (tools/registry.py) — no input_schema."""
+    for schema, _handler in tools.TOOLS:
+        assert "parameters" in schema, schema["name"]
+        assert "input_schema" not in schema, schema["name"]
+        assert isinstance(schema["parameters"], dict)
+        assert schema["parameters"]["type"] == "object"
+
+
 def test_manifest_provides_tools_matches_schemas():
     """plugin.yaml provides_tools must equal the registered schema names."""
     import re
