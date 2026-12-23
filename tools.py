@@ -123,20 +123,23 @@ def load_devices() -> List[Dict[str, str]]:
 
 
 def resolve_device(devices: List[Dict[str, str]], reference: str) -> Dict[str, str]:
-    """Find an imported device by name (case-insensitive) or did."""
+    """Find an imported device by its EXACT name (case-insensitive) or did.
+
+    Substring matches are deliberately rejected: a partial name could address
+    the wrong device, and writes must never target a device the caller did not
+    name exactly.
+    """
     ref = str(reference or "").strip()
     if not ref:
-        raise DeviceConfigError("no device reference given — pass the device name or did "
+        raise DeviceConfigError("no device reference given — pass the exact device name or did "
                                "(see xiaomi_devices)")
     lowered = ref.lower()
     for device in devices:
         if device["did"] == ref or device["name"].lower() == lowered:
             return device
-    matches = [d["name"] for d in devices if lowered in d["name"].lower()]
-    if len(matches) == 1:
-        return next(d for d in devices if d["name"] == matches[0])
     known = ", ".join(d["name"] for d in devices) or "(none imported)"
-    raise DeviceConfigError(f"no imported device matches '{ref}' — known devices: {known}")
+    raise DeviceConfigError(f"no imported device matches '{ref}' (exact name or did "
+                           f"required) — known devices: {known}")
 
 
 def _device_for(device: Dict[str, str]):
@@ -230,6 +233,33 @@ def _handle_get_props(args: dict, **kwargs) -> str:
         return tool_error(f"xiaomi_get_props failed: {exc}")
 
 
+def _validate_writes(resolved: List[Dict[str, Any]],
+                     device_model: Optional[str]) -> None:
+    """Refuse write batches the device must never receive: every entry needs a
+    ``value``, and no entry may address a read-only / notify-only property.
+
+    Raises DeviceConfigError listing the offending entries; message never
+    contains device secrets.
+    """
+    mapping = props.model_map(device_model) or {}
+    problems: List[str] = []
+    for item in resolved:
+        label = item.get("name") or f"siid {item['siid']}/piid {item['piid']}"
+        if "value" not in item or item["value"] is None:
+            problems.append(f"'{label}' has no value — every write needs "
+                            f"{{\"name\"|\"siid\"+\"piid\", \"value\": ...}}")
+            continue
+        spec = mapping.get(f"{item['siid']}:{item['piid']}")
+        if spec is not None and spec.get("rw") != "rw":
+            access = spec.get("rw")
+            problems.append(
+                f"'{label}' is read-only" if access == "r" else f"'{label}' is notify-only")
+    if problems:
+        raise DeviceConfigError(
+            "refusing to write: " + "; ".join(problems) + " — readable/notify-only "
+            "properties and value-less entries are never sent to the device")
+
+
 def _handle_set_props(args: dict, **kwargs) -> str:
     try:
         devices = load_devices()
@@ -242,6 +272,10 @@ def _handle_set_props(args: dict, **kwargs) -> str:
             for item in resolved:
                 item["did"] = device["did"]
         except ValueError as exc:
+            return tool_error(str(exc))
+        try:
+            _validate_writes(resolved, device["model"] or None)
+        except DeviceConfigError as exc:
             return tool_error(str(exc))
         try:
             dev = _device_for(device)
@@ -318,8 +352,8 @@ def _missing_dependency_message() -> str:
 
 DEVICE_REF_PROPERTY = {
     "type": "string",
-    "description": "Imported device: its name (case-insensitive, substring match "
-                   "allowed when unique) or its did. See xiaomi_devices.",
+    "description": "Imported device: its EXACT name (case-insensitive) or its did — "
+                   "partial names are rejected. See xiaomi_devices.",
 }
 
 PROPS_PROPERTY = {

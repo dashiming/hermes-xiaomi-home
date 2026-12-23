@@ -172,9 +172,14 @@ def test_resolve_by_name_and_did(configured):
     assert tools.resolve_device(devices, "789")["name"] == "Air Purifier"
 
 
-def test_resolve_unique_substring(configured):
+def test_resolve_partial_name_rejected(configured):
+    """A substring must NOT match: writes could otherwise hit the wrong device."""
     devices = tools.load_devices()
-    assert tools.resolve_device(devices, "purifier")["did"] == "789"
+    with pytest.raises(tools.DeviceConfigError) as excinfo:
+        tools.resolve_device(devices, "purifier")
+    assert "exact name or did required" in str(excinfo.value)
+    with pytest.raises(tools.DeviceConfigError):
+        tools.resolve_device(devices, "Bedroom")
 
 
 def test_resolve_ambiguous_or_unknown_errors(configured):
@@ -326,6 +331,59 @@ def test_set_props_old_read_failure_does_not_block_write(configured, fake_transp
         lan_top.make_device = real_make
     assert result["written"][0]["ok"] is True
     assert result["written"][0]["old"] is None
+
+
+def test_set_props_refuses_entry_without_value(configured, fake_transport):
+    """No value (missing or null) → refused before any device I/O."""
+    created = fake_transport()
+    result = json.loads(tools._handle_set_props(
+        {"device": "Bedroom Plug", "props": [{"name": "on"}]}))
+    assert "error" in result and "no value" in result["error"]
+    assert created == []  # no device was contacted
+    result = json.loads(tools._handle_set_props(
+        {"device": "Bedroom Plug", "props": [{"name": "on", "value": None}]}))
+    assert "no value" in result["error"]
+    assert created == []
+
+
+def test_set_props_refuses_read_only_property(configured, fake_transport):
+    """Known read-only properties (rw: 'r'/'n') are refused, not written."""
+    created = fake_transport()
+    for prop in ({"name": "voltage"}, {"siid": 5, "piid": 3},
+                 {"name": "switch_event"}, {"siid": 6, "piid": 1}):
+        result = json.loads(tools._handle_set_props(
+            {"device": "Bedroom Plug", "props": [dict(prop, value=1.0)]}))
+        assert "error" in result, prop
+        assert "read-only" in result["error"] or "notify-only" in result["error"]
+    assert created == []  # nothing reached the device
+    # A writable property in the SAME batch does not slip through either:
+    result = json.loads(tools._handle_set_props(
+        {"device": "Bedroom Plug",
+         "props": [{"name": "on", "value": True}, {"name": "voltage"}]}))
+    assert "error" in result and created == []
+
+
+def test_set_props_unknown_model_allows_explicit_value(configured, fake_transport):
+    """Unknown models have no rw map: explicit siid/piid writes with a value
+    still pass validation (the model spec is authoritative, not the plugin)."""
+    created = fake_transport({
+        "192.168.1.50": [
+            [{"did": "789", "siid": 1, "piid": 2, "value": 500, "code": 0}],
+            [{"did": "789", "siid": 1, "piid": 2, "code": 0}],
+        ]})
+    result = json.loads(tools._handle_set_props(
+        {"device": "Air Purifier", "props": [{"siid": 1, "piid": 2, "value": 800}]}))
+    assert result["written"][0]["ok"] is True
+
+
+def test_set_props_partial_device_name_rejected(configured, fake_transport):
+    """Partial names never resolve — the write is refused, not misrouted."""
+    created = fake_transport()
+    result = json.loads(tools._handle_set_props(
+        {"device": "purifier", "props": [{"name": "on", "value": True}]}))
+    assert "error" in result
+    assert "no imported device" in result["error"]
+    assert created == []
 
 
 def test_device_info_whitelisted_snapshot(configured, fake_transport):
