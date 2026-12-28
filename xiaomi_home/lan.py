@@ -94,14 +94,19 @@ def make_device(token: str, ip: str, timeout: float = DEFAULT_TIMEOUT_SECONDS):
             raise XiaomiLanError(f"could not create device client for {ip}: {exc}") from exc
 
 
-def _send_with_retry(dev, method: str, params: Any) -> Any:
-    """``dev.send`` with one retry; raises XiaomiLanError with actionable text.
+def _send_with_retry(dev, method: str, params: Any, retries: int = RETRIES) -> Any:
+    """``dev.send`` with a bounded retry count; raises XiaomiLanError.
 
+    Reads/info use one retry (idempotent). Mutating writes pass ``retries=0``:
+    a UDP timeout after sending a write is ambiguous (the device may have
+    applied it), so the plugin never re-sends a write blindly — the handler
+    reports ``outcome_unknown`` and tells the caller to read the property back.
     Runs inside :func:`_quiet_miio_debug` (python-miio logs raw frames at DEBUG).
     """
     last_error: Optional[Exception] = None
+    attempts = max(0, int(retries)) + 1
     with _quiet_miio_debug():
-        for _attempt in range(1 + RETRIES):
+        for _attempt in range(attempts):
             try:
                 return dev.send(method, params)
             except Exception as exc:  # noqa: BLE001 — python-miio raises many transport types
@@ -109,8 +114,9 @@ def _send_with_retry(dev, method: str, params: Any) -> Any:
     text = str(last_error)
     lowered = text.lower()
     if "timed out" in lowered or "timeout" in lowered:
+        suffix = "after retry" if attempts > 1 else "after one attempt, not retried — outcome unknown"
         raise XiaomiLanError(
-            f"device did not answer '{method}' (UDP timeout after retry) — the "
+            f"device did not answer '{method}' (UDP timeout {suffix}) — the "
             f"device may be offline, on another network, or filtering LAN "
             f"packets; check its IP and power ({text})"
         ) from last_error
@@ -139,7 +145,7 @@ def write_properties(dev, requests: List[Dict[str, Any]]) -> List[Dict[str, Any]
     """MIoT property write: [{"did","siid","piid","value"}] -> [{"did","siid","piid","code"}]."""
     payload = [{"did": str(r["did"]), "siid": int(r["siid"]), "piid": int(r["piid"]),
                 "value": r["value"]} for r in requests]
-    reply = _send_with_retry(dev, "set_properties", payload)
+    reply = _send_with_retry(dev, "set_properties", payload, retries=0)
     return _as_result_list(reply)
 
 

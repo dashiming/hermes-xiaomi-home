@@ -1,6 +1,6 @@
 [project]
 name = "hermes-xiaomi-home"
-version = "0.1.1"
+version = "0.2.0"
 description = "Direct LAN control of Xiaomi Mi Home devices from Hermes Agent — community plugin"
 readme = "README.md"
 license = { text = "Apache-2.0" }

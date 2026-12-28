@@ -104,15 +104,34 @@ If you obtain tokens via the Home Assistant xiaomi_home cloud API yourself, thes
 - **Tokens are never logged or stored** outside the Hermes secret config; device replies are whitelisted before they leave the transport layer.
 - **Logging hygiene:** python-miio logs raw request/reply frames at DEBUG (`miio/miioprotocol.py`), and the miIO.info reply echoes the device token. The plugin raises the `miio` logger to INFO for the duration of every device operation (constructor and each send), so a Hermes `--verbose` (root DEBUG) session cannot receive those frames; the previous logger level is restored afterwards.
 
+## Permissions, capability model, audit & reliability
+
+- **Capability / permission model** (plugin-internal; no Hermes host capabilities are requested — only public `ctx.register_tool` + `ctx.register_hook`): every tool belongs to a scope — `read` (`xiaomi_devices`, `xiaomi_get_props`, `xiaomi_device_info`) or `write` (`xiaomi_set_props`). `xiaomi_permissions` (default `read,write`) is the comma-separated grant list; set it to `read` for an observe-only setup. Unknown scopes fail closed.
+- **Fine-grained authorization:** `xiaomi_allowed_devices` optionally restricts every operation (listing, reads, writes, and the approval hook) to an exact-name/did allowlist. Writes still require the per-change approval (`rule_key` covers did + siid:piid + value).
+- **Tool-call idempotency:** `xiaomi_set_props` accepts an optional `idempotency_key` (≤128 chars). Repeating the same call with the same key and identical device/properties/values within 10 minutes returns the original result (`idempotent_replay: true`) without touching the device — and the approval hook skips re-prompting for that replay. Reusing a key for different arguments is refused.
+- **Timeout & failure recovery:** `xiaomi_timeout_seconds` (1–30 s, default 4) sets the LAN request timeout. Reads/info retry once; **writes are never re-sent blindly** — a UDP timeout is reported with `outcome_unknown: true` and instructions to read the property back before retrying.
+- **Execution audit:** when `xiaomi_audit_log` is enabled (default), every tool call and approval decision appends a JSONL record to `audit.jsonl` in the plugin data dir (0600, rotated at 1 MB): tool, action class, target did, outcome, duration, and only *hashes* of write values / idempotency keys — tokens and raw values never enter the log.
+- **Sensitive operations:** `xiaomi_set_props` is always escalated to Hermes' approval gate by the `pre_tool_call` hook; calls the handler or permission model would refuse are blocked before any approval prompt.
+
 ## 中文简介
 
 xiaomi-home 是 Hermes Agent 的小米米家直控插件：通过局域网（MIoT 协议，python-miio 传输）直接读取和控制米家设备，设备 token 由用户自行导入，运行时不需要云端、不需要 Home Assistant。**所有写入操作（xiaomi_set_props）都会先通过 pre_tool_call hook 升级到用户审批门控**：hook 用与工具完全相同的解析逻辑，展示真正会写入的设备（名称 + did）、属性（名称 + siid/piid）和新值；`rule_key` 是该次变更的指纹：解析后的属性列表会规范化（排序、值按严格 JSON 确定性序列化，NaN / 不可 JSON 序列化的值直接拒绝）并用完整 SHA-256（64 位十六进制）做摘要，所以 `did + [siid, piid, value]…` 无论输入顺序如何都得到同一个 key，而不同设备、属性或值得到不同 key；「本次会话/始终允许」只覆盖这一项具体变更，其它写入会重新询问。工具会拒绝的调用（未知/冲突的设备或属性、name 与 siid/piid 不一致、同一批次里重复列出同一属性、缺少 value、只读属性）由 hook 直接拦截并返回同样的错误，不会让人去批准一个根本不会执行的写入；只读属性和缺少 value 的写入一律拒绝，设备名或 did 必须精确匹配。语音/音箱功能请使用配套的 xiaoai-speaker 插件。所有写入路径都必须经过 `_resolve_write_request()` 并返回同样的变更级 `rule_key`（没有第二条写入入口）。python-miio 在 DEBUG 级别会打印原始请求/响应帧（miIO.info 响应会回显 token），本插件在每次设备操作期间把 `miio` logger 临时提到 INFO 并在结束后恢复，避免 Hermes `--verbose` 日志泄露 token/原始响应。本插件为非官方项目，与小米公司无关。
 
 
+### 权限、审计与可靠性
+
+- **能力权限模型**：不向 Hermes 申请任何宿主 capability（只用公开的 `ctx.register_tool` / `ctx.register_hook`）。每个工具归属一个 scope：`read`（`xiaomi_devices` / `xiaomi_get_props` / `xiaomi_device_info`）或 `write`（`xiaomi_set_props`）；`xiaomi_permissions` 默认 `read,write`，设为 `read` 即只读模式，未知 scope 直接拒绝。
+- **细粒度授权**：`xiaomi_allowed_devices` 可把列出/读取/写入/审批 hook 全部限制在精确名称或 did 白名单内；写入仍需逐次变更审批（`rule_key` 覆盖 did + siid:piid + value）。
+- **工具调用幂等性**：`xiaomi_set_props` 支持可选 `idempotency_key`（≤128 字符）；同 key 同参数在 10 分钟内重复调用直接返回原结果（`idempotent_replay: true`），不会再次写入设备，审批 hook 对已缓存的重复调用也不再重复询问；同 key 换参数会被拒绝。
+- **超时与失败恢复**：`xiaomi_timeout_seconds`（1–30 秒，默认 4）控制局域网超时。读取/info 允许重试一次；**写入绝不盲目重发**——UDP 超时会返回 `outcome_unknown: true` 并提示先用 `xiaomi_get_props` 回读再决定是否重试。
+- **执行审计**：`xiaomi_audit_log` 默认开启，每次工具调用与审批决定以 JSONL 追加到插件数据目录 `audit.jsonl`（0600，1MB 轮转）：工具、动作类别、目标 did、结果、耗时，以及写入值/idempotency key 的**哈希**——token 与原始值永不入日志。
+- **敏感操作审批**：`xiaomi_set_props` 始终经 `pre_tool_call` hook 升级到 Hermes 审批门控；handler 或权限模型会拒绝的调用在审批前直接 block。
+
 ## Project files
 
 - [CHANGELOG.md](CHANGELOG.md) — release history.
 - [SECURITY.md](SECURITY.md) — how to report a vulnerability privately.
+- [RELEASING.md](RELEASING.md) — release checklist and the official catalog pin decision rule.
 
 ## License
 

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
+### Added
+- Capability-scoped permission model (`xiaomi_permissions`: `read`,`write`; default both) enforced in handlers and the approval hook; unknown scopes fail closed.
+- Fine-grained per-device authorization via `xiaomi_allowed_devices` (exact name or did allowlist; filters listing and blocks other devices everywhere).
+- Tool-call idempotency for `xiaomi_set_props` (`idempotency_key`, 10-minute replay window, conflict refused, approval skipped for cached replays).
+- Execution audit log (`xiaomi_audit_log`, default on): `audit.jsonl` JSONL with tool/action/target/outcome/duration and hashed values only; 1 MB rotation.
+- Configurable LAN timeout `xiaomi_timeout_seconds` (1–30 s, default 4) forwarded to `miio.Device` and health probes.
+- `RELEASING.md` + `scripts/catalog_pin_check.py`: release checklist and automated check for whether the official catalog commit pin must move.
+
+### Changed
+- **Writes are no longer retried**: a timed-out `set_properties` gets one attempt and returns `outcome_unknown: true` with read-back instructions (reads/info still retry once).
+- `plugin.yaml` declares the new settings; `provides_hooks` unchanged.
+
+
 ## [0.1.1] - 2026-12-28
 
 ### Added
@@ -28,6 +43,7 @@ Initial public release, admitted to the official Hermes plugin catalog (see the 
 - Logging hygiene (`lan._quiet_miio_debug()`), timeout forwarding, bounded dependency `python-miio>=0.5.12,<0.6`; 101 tests with Hermes core importable; live-verified on `chuangmi.plug.212a01`.
 - Canonical Apache-2.0 `LICENSE`; recovery/approval hardening and live-verified behaviour documented in the README.
 
-[Unreleased]: https://github.com/dashiming/hermes-xiaomi-home/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/dashiming/hermes-xiaomi-home/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/dashiming/hermes-xiaomi-home/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/dashiming/hermes-xiaomi-home/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/dashiming/hermes-xiaomi-home/releases/tag/v0.1.0

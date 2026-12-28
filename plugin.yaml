@@ -1,7 +1,7 @@
 name: xiaomi-home
 label: Xiaomi Home (LAN)
 kind: standalone
-version: 0.1.1
+version: 0.2.0
 author: dashiming
 license: Apache-2.0
 description: >
@@ -30,4 +30,28 @@ config_schema:
     env: XIAOMI_DEVICES_JSON
     label: "Xiaomi devices JSON"
     description: "JSON array of imported devices: [{\"name\":...,\"did\":...,\"token\":...,\"ip\":...,\"model\":...}] — obtain tokens via your own tools; this plugin never extracts tokens from other apps"
+    required: false
+  xiaomi_permissions:
+    type: str
+    default: "read,write"
+    label: "Permission scopes"
+    description: "Comma-separated capability scopes granted to this plugin: read, write. Set to read for a read-only (observe only) setup; empty/unset means read,write."
+    required: false
+  xiaomi_allowed_devices:
+    type: str
+    default: ""
+    label: "Allowed devices"
+    description: "Optional comma-separated allowlist of exact device names or dids (fine-grained authorization). Empty = all imported devices are permitted."
+    required: false
+  xiaomi_timeout_seconds:
+    type: float
+    default: 4.0
+    label: "LAN timeout (seconds)"
+    description: "Timeout for each LAN request, clamped to 1-30 seconds (default 4)."
+    required: false
+  xiaomi_audit_log:
+    type: bool
+    default: true
+    label: "Execution audit log"
+    description: "Append a JSONL audit record (tool, target, outcome, duration, hashed values — never tokens) to audit.jsonl in the plugin data dir."
     required: false

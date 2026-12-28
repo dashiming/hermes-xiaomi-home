@@ -31,9 +31,24 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .xiaomi_home import lan, props
+from .xiaomi_home.audit import AuditLog, fingerprint as _fingerprint
+from .xiaomi_home.idempotency import (
+    IdempotencyConflict,
+    IdempotencyError,
+    IdempotencyStore,
+    fingerprint as _request_fingerprint,
+    normalize_key as _normalize_idempotency_key,
+)
+from .xiaomi_home.permissions import (
+    PermissionDenied,
+    filter_allowed,
+    parse_permissions,
+    require_allowed_device,
+    require_permission,
+)
 from .xiaomi_home.storage import DeviceCache
 
 TOOLSET = "xiaomi"
@@ -67,6 +82,67 @@ def _data_dir() -> Any:
 
 def _cache() -> DeviceCache:
     return DeviceCache(_data_dir())
+
+
+# -- plugin settings (non-secret config_schema keys) ----------------------------
+
+
+_settings_provider: Optional[Callable[..., Any]] = None
+
+
+def set_settings_provider(provider: Optional[Callable[..., Any]]) -> None:
+    """Inject the settings reader (wired from ``register`` for testability)."""
+    global _settings_provider
+    _settings_provider = provider
+
+
+def _plugin_setting(key: str, default: Any = "") -> Any:
+    if _settings_provider is None:
+        return default
+    try:
+        got = _settings_provider(key, default)
+        return default if got is None else got
+    except Exception:
+        return default
+
+
+def _plugin_bool(key: str, default: bool) -> bool:
+    raw = _plugin_setting(key, "")
+    if raw is None or str(raw).strip() == "":
+        return default
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _timeout_seconds() -> float:
+    """Configured LAN timeout (clamped 1–30 s, default 4 s)."""
+    raw = _plugin_setting("xiaomi_timeout_seconds", "")
+    try:
+        value = float(str(raw).strip()) if str(raw).strip() else lan.DEFAULT_TIMEOUT_SECONDS
+    except ValueError:
+        value = lan.DEFAULT_TIMEOUT_SECONDS
+    return max(1.0, min(30.0, value))
+
+
+def _permissions_setting() -> str:
+    return str(_plugin_setting("xiaomi_permissions", "") or "")
+
+
+def _allowed_devices_setting() -> str:
+    return str(_plugin_setting("xiaomi_allowed_devices", "") or "")
+
+
+def _audit_enabled() -> bool:
+    return _plugin_bool("xiaomi_audit_log", True)
+
+
+def _audit() -> AuditLog:
+    return AuditLog(_data_dir())
+
+
+def _idem() -> IdempotencyStore:
+    return IdempotencyStore(_data_dir())
 
 
 def tool_error(message: str) -> str:
@@ -156,7 +232,14 @@ def resolve_device(devices: List[Dict[str, str]], reference: str) -> Dict[str, s
 
 def _device_for(device: Dict[str, str]):
     """Build the python-miio client for an imported device (lazy import)."""
-    return lan.make_device(device["token"], device["ip"])
+    return lan.make_device(device["token"], device["ip"], timeout=_timeout_seconds())
+
+
+def _authorized_device(devices: List[Dict[str, str]], reference: Any) -> Dict[str, str]:
+    """resolve_device + per-device allowlist enforcement (fine-grained auth)."""
+    device = resolve_device(devices, reference)
+    require_allowed_device(device, _allowed_devices_setting())
+    return device
 
 
 def _parse_props_arg(raw: Any) -> List[Dict[str, Any]]:
@@ -180,9 +263,17 @@ def _parse_props_arg(raw: Any) -> List[Dict[str, Any]]:
 
 def _handle_devices(args: dict, **kwargs) -> str:
     try:
+        require_permission("xiaomi_devices", _permissions_setting())
         devices = load_devices()
         if not devices:
             return tool_error(NO_DEVICES_ERROR)
+        allowlist = _allowed_devices_setting()
+        permitted = filter_allowed(devices, allowlist)
+        if allowlist and not permitted:
+            return tool_error(
+                "no imported device is permitted by xiaomi_allowed_devices — "
+                "update the allowlist or the imported device list")
+        devices = permitted
         health_check = bool(args.get("health_check", False))
         cache = _cache()
         entries: List[Dict[str, Any]] = []
@@ -199,7 +290,8 @@ def _handle_devices(args: dict, **kwargs) -> str:
                         entry[key] = cached[key]
             else:
                 try:
-                    probe = lan.health_probe(device["token"], device["ip"])
+                    probe = lan.health_probe(device["token"], device["ip"],
+                                             timeout=_timeout_seconds())
                 except lan.MiioDependencyError:
                     return tool_error(_missing_dependency_message())
                 entry["health"] = probe
@@ -208,9 +300,12 @@ def _handle_devices(args: dict, **kwargs) -> str:
                     last_health="online" if probe.get("online") else "offline",
                     fw_ver=probe.get("fw_ver"))
             entries.append(entry)
-        return tool_ok({"count": len(entries), "devices": entries,
-                        "health_checked": health_check})
-    except DeviceConfigError as exc:
+        payload: Dict[str, Any] = {"count": len(entries), "devices": entries,
+                                   "health_checked": health_check}
+        if allowlist:
+            payload["allowlist_filtered"] = True
+        return tool_ok(payload)
+    except (DeviceConfigError, PermissionDenied) as exc:
         return tool_error(str(exc))
     except Exception as exc:  # noqa: BLE001 — handlers never raise
         return tool_error(f"xiaomi_devices failed: {exc}")
@@ -218,10 +313,11 @@ def _handle_devices(args: dict, **kwargs) -> str:
 
 def _handle_get_props(args: dict, **kwargs) -> str:
     try:
+        require_permission("xiaomi_get_props", _permissions_setting())
         devices = load_devices()
         if not devices:
             return tool_error(NO_DEVICES_ERROR)
-        device = resolve_device(devices, args.get("device", ""))
+        device = _authorized_device(devices, args.get("device", ""))
         prop_specs = _parse_props_arg(args.get("props"))
         try:
             resolved = props.resolve_props(device["model"] or None, prop_specs)
@@ -237,7 +333,7 @@ def _handle_get_props(args: dict, **kwargs) -> str:
         results = props.annotate_results(device["model"] or None, results)
         return tool_ok({"device": device["name"], "did": device["did"],
                         "results": results})
-    except DeviceConfigError as exc:
+    except (DeviceConfigError, PermissionDenied) as exc:
         return tool_error(str(exc))
     except lan.XiaomiLanError as exc:
         return tool_error(str(exc))
@@ -292,13 +388,14 @@ def _resolve_write_request(args: Any) -> Tuple[Dict[str, str], List[Dict[str, An
     unknown or ambiguous device, unknown property, conflicting name vs
     siid/piid, missing value, read-only/notify-only property.
     """
+    require_permission(SET_PROPS_TOOL, _permissions_setting())
     if not isinstance(args, dict):
         raise DeviceConfigError(
             "xiaomi_set_props arguments must be an object with 'device' and 'props'")
     devices = load_devices()
     if not devices:
         raise DeviceConfigError(NO_DEVICES_ERROR)
-    device = resolve_device(devices, args.get("device", ""))
+    device = _authorized_device(devices, args.get("device", ""))
     prop_specs = _parse_props_arg(args.get("props"))
     try:
         resolved = props.resolve_props(device["model"] or None, prop_specs)
@@ -329,6 +426,17 @@ def _resolve_write_request(args: Any) -> Tuple[Dict[str, str], List[Dict[str, An
 def _handle_set_props(args: dict, **kwargs) -> str:
     try:
         device, resolved = _resolve_write_request(args)
+        idem_key = ""
+        request_fp = ""
+        if isinstance(args, dict) and args.get("idempotency_key") is not None:
+            idem_key = _normalize_idempotency_key(args.get("idempotency_key"))
+        if idem_key:
+            request_fp = _request_fingerprint(
+                [[item["siid"], item["piid"], _canonical_value(item.get("value"))]
+                 for item in resolved])
+            cached = _idem().lookup(idem_key, request_fp)
+            if cached is not None:
+                return tool_ok({**cached, "idempotent_replay": True})
         try:
             dev = _device_for(device)
             report: List[Dict[str, Any]] = []
@@ -360,12 +468,26 @@ def _handle_set_props(args: dict, **kwargs) -> str:
                     entry["error"] = str(exc)
                 entry["new"] = item.get("value")
                 report.append(entry)
-            return tool_ok({"device": device["name"], "did": device["did"],
-                            "written": report,
-                            "note": "old->new per property; code 0 = device accepted"})
+            uncertain = any(entry.get("ok") is False
+                            and "did not answer" in str(entry.get("error", ""))
+                            for entry in report)
+            payload: Dict[str, Any] = {
+                "device": device["name"], "did": device["did"],
+                "written": report,
+                "note": "old->new per property; code 0 = device accepted",
+            }
+            if uncertain:
+                payload["outcome_unknown"] = True
+                payload["note"] += (" — a write timed out after one attempt and was NOT "
+                                    "retried (the device may or may not have applied it); "
+                                    "read the property back with xiaomi_get_props before "
+                                    "retrying")
+            if idem_key:
+                _idem().remember(idem_key, request_fp, payload)
+            return tool_ok(payload)
         except lan.MiioDependencyError:
             return tool_error(_missing_dependency_message())
-    except DeviceConfigError as exc:
+    except (DeviceConfigError, PermissionDenied, IdempotencyError) as exc:
         return tool_error(str(exc))
     except Exception as exc:  # noqa: BLE001
         return tool_error(f"xiaomi_set_props failed: {exc}")
@@ -373,10 +495,11 @@ def _handle_set_props(args: dict, **kwargs) -> str:
 
 def _handle_device_info(args: dict, **kwargs) -> str:
     try:
+        require_permission("xiaomi_device_info", _permissions_setting())
         devices = load_devices()
         if not devices:
             return tool_error(NO_DEVICES_ERROR)
-        device = resolve_device(devices, args.get("device", ""))
+        device = _authorized_device(devices, args.get("device", ""))
         try:
             dev = _device_for(device)
             info = lan.device_info(dev)
@@ -388,7 +511,7 @@ def _handle_device_info(args: dict, **kwargs) -> str:
                               last_health="online", fw_ver=info.get("fw_ver"))
         return tool_ok({"device": device["name"], "did": device["did"],
                         "info": info})
-    except DeviceConfigError as exc:
+    except (DeviceConfigError, PermissionDenied) as exc:
         return tool_error(str(exc))
     except Exception as exc:  # noqa: BLE001
         return tool_error(f"xiaomi_device_info failed: {exc}")
@@ -477,6 +600,14 @@ XIAOMI_SET_PROPS_SCHEMA: Dict[str, Any] = {
                                "models) or [{\"siid\":...,\"piid\":...,\"value\":...}]. "
                                "Each write is sent as its own single-property RPC.",
             },
+            "idempotency_key": {
+                "type": "string",
+                "description": "Optional caller-supplied key (max 128 chars). "
+                               "Retrying the same call with the same key and the "
+                               "same device/properties/values returns the original "
+                               "result without writing again (10-minute window); "
+                               "reusing a key for a different write is refused.",
+            },
         },
         "required": ["device", "props"],
     },
@@ -564,6 +695,15 @@ def _change_rule_key(device: Dict[str, str], resolved: List[Dict[str, Any]]) -> 
     return f"{SET_PROPS_TOOL}:{device['did']}:{digest}"
 
 
+def _audit_record(event: Dict[str, Any]) -> None:
+    """Best-effort audit append; never raises and respects the config switch."""
+    try:
+        if _audit_enabled():
+            _audit().record(event)
+    except Exception:
+        pass
+
+
 def _on_pre_tool_call(tool_name: str = "", args: Any = None, **_: Any) -> Optional[Dict[str, str]]:
     """Confirmation gate for every ``xiaomi_set_props`` call (catalog safety).
 
@@ -577,29 +717,125 @@ def _on_pre_tool_call(tool_name: str = "", args: Any = None, **_: Any) -> Option
       (Hermes escalates to the human-approval gate; deny/timeout/gate failure
       all fail closed).
     - Unresolvable call (bad args, unknown/conflicting device or property,
-      missing value, read-only property) → ``{"action": "block", "message": ...}``
-      with the same error envelope the handler would return, so the human is
-      never asked to approve a write that cannot run.
+      missing value, read-only property) or a call refused by the configured
+      permission model (``xiaomi_permissions`` / ``xiaomi_allowed_devices``)
+      → ``{"action": "block", "message": ...}`` with the same error envelope
+      the handler would return, so the human is never asked to approve a
+      write that cannot run.
+    - A replay of an ``idempotency_key`` call whose result is already cached
+      → ``None`` (the handler will replay without touching the device).
     - Other tools pass through (``None``).
     """
     if tool_name != SET_PROPS_TOOL:
         return None
     try:
         device, resolved = _resolve_write_request(args)
+        if isinstance(args, dict) and args.get("idempotency_key") is not None:
+            key = _normalize_idempotency_key(args.get("idempotency_key"))
+            if key:
+                fp = _request_fingerprint(
+                    [[item["siid"], item["piid"], _canonical_value(item.get("value"))]
+                     for item in resolved])
+                if _idem().lookup(key, fp) is not None:
+                    _audit_record({"event": "approval", "tool": SET_PROPS_TOOL,
+                                   "action": "replay", "target": device["did"],
+                                   "outcome": "skipped_cached"})
+                    return None
     except Exception as exc:  # fail closed: never raise out of a hook
+        _audit_record({"event": "approval", "tool": SET_PROPS_TOOL,
+                       "action": "block", "outcome": "blocked",
+                       "reason": str(exc)[:200]})
         return {"action": "block", "message": tool_error(str(exc))}
+    rule_key = _change_rule_key(device, resolved)
+    _audit_record({"event": "approval", "tool": SET_PROPS_TOOL, "action": "request",
+                   "target": device["did"], "outcome": "pending",
+                   "rule_key": rule_key})
     return {
         "action": "approve",
         "message": _describe_write(device, resolved),
-        "rule_key": _change_rule_key(device, resolved),
+        "rule_key": rule_key,
     }
+
+
+_ACTION_BY_TOOL = {
+    "xiaomi_devices": "read",
+    "xiaomi_get_props": "read",
+    "xiaomi_set_props": "write",
+    "xiaomi_device_info": "read",
+}
+
+
+def _audit_event(tool_name: str, args: Any, payload: Dict[str, Any],
+                 duration_ms: float) -> Dict[str, Any]:
+    event: Dict[str, Any] = {"event": "tool_call", "tool": tool_name,
+                             "action": _ACTION_BY_TOOL.get(tool_name, "unknown")}
+    if isinstance(args, dict):
+        if args.get("device") is not None:
+            event["device_ref"] = str(args.get("device"))[:80]
+        if tool_name == SET_PROPS_TOOL:
+            event["request_sha256"] = _fingerprint(args.get("props"))
+            if args.get("idempotency_key") is not None:
+                event["idempotency_key_sha256"] = _fingerprint(args.get("idempotency_key"))
+    if isinstance(payload, dict):
+        if payload.get("did"):
+            event["target"] = str(payload.get("did"))
+        if "error" in payload:
+            event["outcome"] = "error"
+            event["error"] = str(payload.get("error"))[:200]
+        else:
+            event["outcome"] = "ok"
+        writes = payload.get("written")
+        if tool_name == SET_PROPS_TOOL and isinstance(writes, list):
+            event["writes"] = [
+                {"siid": item.get("siid"), "piid": item.get("piid"),
+                 "ok": item.get("ok"), "code": item.get("code"),
+                 "new_sha256": _fingerprint(item.get("new"))}
+                for item in writes if isinstance(item, dict)]
+        if payload.get("outcome_unknown"):
+            event["outcome_unknown"] = True
+        if payload.get("idempotent_replay"):
+            event["idempotent_replay"] = True
+    event["duration_ms"] = round(float(duration_ms), 1)
+    return event
+
+
+def _with_audit(tool_name: str, handler):
+    """Wrap a tool handler with an execution-audit record (best-effort)."""
+    def wrapped(args=None, **kwargs):
+        start = time.monotonic()
+        try:
+            result = handler(args or {}, **kwargs)
+        except Exception as exc:
+            _audit_record({"event": "tool_call", "tool": tool_name,
+                           "action": _ACTION_BY_TOOL.get(tool_name, "unknown"),
+                           "outcome": "exception",
+                           "error": f"{exc.__class__.__name__}: {exc}"[:200],
+                           "duration_ms": round((time.monotonic() - start) * 1000.0, 1)})
+            raise
+        if _audit_enabled():
+            try:
+                payload = json.loads(result) if isinstance(result, str) else {}
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            _audit().record(_audit_event(tool_name, args, payload,
+                                         (time.monotonic() - start) * 1000.0))
+        return result
+
+    wrapped.__name__ = getattr(handler, "__name__", "handler")
+    return wrapped
 
 
 def register_tools(ctx) -> None:
     """Register the four Xiaomi Home tools in the ``xiaomi`` toolset plus the
     ``pre_tool_call`` confirmation hook for ``xiaomi_set_props``."""
+    try:
+        set_settings_provider(lambda key, default="": ctx.get_config(key, default=default))
+    except Exception:
+        pass
     for schema, handler in TOOLS:
         ctx.register_tool(
-            name=schema["name"], toolset=TOOLSET, schema=schema, handler=handler,
-            emoji="🏠")
+            name=schema["name"], toolset=TOOLSET, schema=schema,
+            handler=_with_audit(schema["name"], handler), emoji="🏠")
     ctx.register_hook("pre_tool_call", _on_pre_tool_call)
