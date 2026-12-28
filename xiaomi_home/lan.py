@@ -19,7 +19,9 @@ capability probe and unit tests run without it.
 
 from __future__ import annotations
 
+import logging
 import time
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
 DEFAULT_TIMEOUT_SECONDS = 4.0
@@ -28,6 +30,30 @@ RETRIES = 1  # one retry after the first failure; never an infinite loop
 # Whitelist for miIO.info extraction. The raw reply echoes the token and the
 # device uid/mac — anything not listed here is DISCARDED, never logged.
 INFO_WHITELIST = ("model", "fw_ver", "hw_ver", "miio_ver")
+
+_MIIO_LOGGER = "miio"
+
+
+@contextmanager
+def _quiet_miio_debug():
+    """Suppress DEBUG records from the ``miio`` logger hierarchy during device I/O.
+
+    python-miio's legacy transport logs raw request/reply frames at DEBUG
+    (``miio/miioprotocol.py``: ``_LOGGER.debug("%s:%s >>: %s", ip, port, request)``
+    and DEBUG-level reply dumps). The frame's token slot is derived from the
+    device token and the miIO.info reply echoes the plain token, so those
+    records must never reach a Hermes ``--verbose`` (root DEBUG) log. The
+    plugin raises the ``miio`` logger to INFO for the duration of each device
+    operation and restores the previous level afterwards.
+    """
+    logger = logging.getLogger(_MIIO_LOGGER)
+    previous = logger.level
+    if previous < logging.INFO:  # NOTSET (0) or DEBUG (10)
+        logger.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        logger.setLevel(previous)
 
 
 class MiioDependencyError(RuntimeError):
@@ -53,22 +79,33 @@ def _import_device_class():
 
 
 def make_device(token: str, ip: str, timeout: float = DEFAULT_TIMEOUT_SECONDS):
-    """Build a python-miio ``Device`` from an imported (token, ip) pair."""
+    """Build a python-miio ``Device`` from an imported (token, ip) pair.
+
+    ``timeout`` is forwarded to the Device constructor (python-miio's socket
+    timeout for UDP requests). Device construction and every send run inside
+    :func:`_quiet_miio_debug`, so python-miio's DEBUG raw-frame logging cannot
+    leak the token into Hermes logs.
+    """
     device_class = _import_device_class()
-    try:
-        return device_class(ip, token)
-    except TypeError as exc:
-        raise XiaomiLanError(f"could not create device client for {ip}: {exc}") from exc
+    with _quiet_miio_debug():
+        try:
+            return device_class(ip, token, timeout=timeout)
+        except TypeError as exc:
+            raise XiaomiLanError(f"could not create device client for {ip}: {exc}") from exc
 
 
 def _send_with_retry(dev, method: str, params: Any) -> Any:
-    """``dev.send`` with one retry; raises XiaomiLanError with actionable text."""
+    """``dev.send`` with one retry; raises XiaomiLanError with actionable text.
+
+    Runs inside :func:`_quiet_miio_debug` (python-miio logs raw frames at DEBUG).
+    """
     last_error: Optional[Exception] = None
-    for _attempt in range(1 + RETRIES):
-        try:
-            return dev.send(method, params)
-        except Exception as exc:  # noqa: BLE001 — python-miio raises many transport types
-            last_error = exc
+    with _quiet_miio_debug():
+        for _attempt in range(1 + RETRIES):
+            try:
+                return dev.send(method, params)
+            except Exception as exc:  # noqa: BLE001 — python-miio raises many transport types
+                last_error = exc
     text = str(last_error)
     lowered = text.lower()
     if "timed out" in lowered or "timeout" in lowered:

@@ -227,3 +227,22 @@ def test_health_probe_never_raises_on_device_error(fake_device_factory):
     result = lan.health_probe(TOKEN, "192.168.1.23")
     assert result["online"] is False
     assert "boom" in result["error"]
+
+
+# -- timeout forwarding -----------------------------------------------------------------
+
+def test_make_device_forwards_timeout_to_the_device(monkeypatch):
+    """lan.make_device used to drop its timeout argument; it is now forwarded."""
+    seen = {}
+
+    class _D:
+        def __new__(cls, ip, token, *args, **kwargs):
+            seen.update(ip=ip, token=token, kwargs=kwargs)
+            return object()
+
+    monkeypatch.setattr(lan, "_import_device_class", lambda: _D)
+    lan.make_device(TOKEN, "192.168.1.23", timeout=2.5)
+    assert seen["kwargs"].get("timeout") == 2.5
+    seen.clear()
+    lan.make_device(TOKEN, "192.168.1.23")
+    assert seen["kwargs"].get("timeout") == lan.DEFAULT_TIMEOUT_SECONDS
