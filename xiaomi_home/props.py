@@ -67,8 +67,13 @@ def resolve_props(device_model: Optional[str],
     Each entry of ``prop_specs`` is either:
       * {"siid": int, "piid": int}                (passthrough, any model), or
       * {"name": str, ...}                        (friendly name of a KNOWN model)
-    Raises ValueError with an actionable message when a name is unknown for the
-    model or the entry is malformed.
+    An entry that carries BOTH a friendly name and siid/piid is only accepted
+    when the two agree for the device model: a conflicting pair is refused
+    (never silently resolved in favour of the numeric ids), and on a model
+    with no property map the name cannot be verified, so both-at-once is
+    refused there as well. Raises ValueError with an actionable message when
+    a name is unknown for the model, the entry is malformed, or name and ids
+    disagree.
     """
     mapping = model_map(device_model)
     name_to_ids = {spec["name"]: key for key, spec in (mapping or {}).items()}
@@ -83,11 +88,33 @@ def resolve_props(device_model: Optional[str],
             except (TypeError, ValueError) as exc:
                 raise ValueError("siid/piid must be integers") from exc
             item: Dict[str, Any] = {"siid": siid, "piid": piid}
+            raw_name = entry.get("name")
+            name = str(raw_name).strip() if raw_name is not None else ""
+            if name:
+                key = f"{siid}:{piid}"
+                if mapping is None:
+                    raise ValueError(
+                        f"conflicting property input: model "
+                        f"{device_model or '(unknown model)'} has no property map, "
+                        f"so the name '{name}' cannot be verified against siid "
+                        f"{siid}/piid {piid} — pass either the name or siid/piid, "
+                        "not both")
+                spec = mapping.get(key)
+                if spec is None or spec.get("name") != name:
+                    what = (f"'{spec['name']}'" if spec is not None
+                            else "no known property")
+                    raise ValueError(
+                        f"conflicting property for model {device_model}: name "
+                        f"'{name}' does not match siid {siid}/piid {piid} "
+                        f"({what}) — make the name and ids agree, or pass only one")
+                item["name"] = spec["name"]
             if "value" in entry:
                 item["value"] = entry["value"]
-            if "name" in entry:
-                item["name"] = str(entry["name"])
             resolved.append(item)
+        elif "siid" in entry or "piid" in entry:
+            raise ValueError(
+                "property entry with siid needs piid too (and vice versa) — "
+                "pass both numeric ids, or a friendly name on its own")
         elif "name" in entry:
             name = str(entry["name"]).strip()
             key = name_to_ids.get(name)

@@ -81,3 +81,41 @@ def test_annotate_results_adds_names():
 def test_annotate_results_unknown_model_unchanged():
     results = [{"siid": 2, "piid": 1, "value": True, "code": 0}]
     assert props.annotate_results("other.model", results) == results
+
+
+# -- conflicting name vs siid/piid inputs ----------------------------------------------
+
+def test_resolve_name_with_consistent_ids_is_accepted():
+    """A name paired with the ids it maps to is fine and keeps the canonical name."""
+    resolved = props.resolve_props(
+        PLUG, [{"name": "on", "siid": 2, "piid": 1, "value": True}])
+    assert resolved == [{"siid": 2, "piid": 1, "name": "on", "value": True}]
+
+
+def test_resolve_conflicting_name_and_ids_raises():
+    """name 'on' with ids 2:6 (temperature) is refused — never resolved by ids."""
+    with pytest.raises(ValueError) as excinfo:
+        props.resolve_props(PLUG, [{"name": "on", "siid": 2, "piid": 6, "value": 1}])
+    message = str(excinfo.value)
+    assert "conflict" in message
+    assert "on" in message and "siid 2/piid 6" in message
+
+
+def test_resolve_name_with_ids_outside_the_map_raises():
+    with pytest.raises(ValueError) as excinfo:
+        props.resolve_props(PLUG, [{"name": "on", "siid": 9, "piid": 9}])
+    assert "no known property" in str(excinfo.value)
+
+
+def test_resolve_name_with_ids_on_unknown_model_raises():
+    """No property map → the name cannot be verified against the ids."""
+    with pytest.raises(ValueError) as excinfo:
+        props.resolve_props("unknown.model", [{"name": "on", "siid": 1, "piid": 2}])
+    assert "no property map" in str(excinfo.value)
+
+
+def test_resolve_partial_siid_piid_raises():
+    with pytest.raises(ValueError):
+        props.resolve_props(PLUG, [{"siid": 2}])
+    with pytest.raises(ValueError):
+        props.resolve_props(PLUG, [{"name": "on", "siid": 2}])

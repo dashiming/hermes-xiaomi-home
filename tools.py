@@ -16,15 +16,19 @@ lazily inside handlers, so loading the plugin never requires the dependency.
 No cloud calls, no background threads, no discovery promises: the runtime is
 LAN-only against user-imported (token, ip) pairs.
 
-Writes are confirmation-first: a ``pre_tool_call`` hook intercepts every
-``xiaomi_set_props`` call and returns ``{"action": "approve", ...}`` showing
-the device, the properties and the new values, so Hermes escalates the call
-to the human-approval gate before anything touches a device (deny, timeout,
-or gate failure all fail closed).
+Writes are confirmation-first: a ``pre_tool_call`` hook resolves every
+``xiaomi_set_props`` call with the same logic as the handler and returns
+``{"action": "approve", "message": ..., "rule_key": ...}`` showing the exact
+device, properties and values that will be sent; the ``rule_key`` scopes a
+remembered approval to that exact change (did + siid:piid + value). Calls the
+handler would refuse are blocked by the hook with the same error envelope (no
+human approval wasted on a write that cannot run). Deny, timeout, or gate
+failure all fail closed.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -268,23 +272,63 @@ def _validate_writes(resolved: List[Dict[str, Any]],
             "properties and value-less entries are never sent to the device")
 
 
+def _canonical_value(value: Any) -> str:
+    """Deterministic JSON serialization of one write value.
+
+    Strict: no ``default=`` coercion and NaN/Infinity are rejected, so a value
+    that cannot be canonically hashed is refused before it can reach a device
+    (the approval prompt, the write and the rule_key all use this one form).
+    """
+    return json.dumps(value, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), allow_nan=False)
+
+
+def _resolve_write_request(args: Any) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
+    """Resolve a ``xiaomi_set_props`` call: (device, resolved properties).
+
+    Shared by the handler and the approval hook so BOTH see the exact same
+    device (exact name or did), properties (siid:piid -> value) and values.
+    Refuses anything the handler would refuse: malformed config/args,
+    unknown or ambiguous device, unknown property, conflicting name vs
+    siid/piid, missing value, read-only/notify-only property.
+    """
+    if not isinstance(args, dict):
+        raise DeviceConfigError(
+            "xiaomi_set_props arguments must be an object with 'device' and 'props'")
+    devices = load_devices()
+    if not devices:
+        raise DeviceConfigError(NO_DEVICES_ERROR)
+    device = resolve_device(devices, args.get("device", ""))
+    prop_specs = _parse_props_arg(args.get("props"))
+    try:
+        resolved = props.resolve_props(device["model"] or None, prop_specs)
+    except ValueError as exc:  # unknown/conflicting property: same refusal as the handler
+        raise DeviceConfigError(str(exc)) from exc
+    seen: Dict[str, Dict[str, Any]] = {}
+    for item in resolved:
+        item["did"] = device["did"]
+        key = f"{item['siid']}:{item['piid']}"
+        if key in seen:
+            raise DeviceConfigError(
+                f"duplicate property siid {item['siid']}/piid {item['piid']} in one "
+                "xiaomi_set_props call — list each property once with a single value "
+                "(conflicting duplicates are refused, not resolved silently)")
+        seen[key] = item
+    for item in resolved:
+        try:
+            _canonical_value(item.get("value"))
+        except (TypeError, ValueError) as exc:
+            raise DeviceConfigError(
+                f"value for siid {item['siid']}/piid {item['piid']} cannot be "
+                f"serialized deterministically ({exc}) — pass a JSON value "
+                "(string, number, boolean, list or object, no NaN/Infinity)") from exc
+    _validate_writes(resolved, device["model"] or None)
+    return device, resolved
+
+
 def _handle_set_props(args: dict, **kwargs) -> str:
     try:
-        devices = load_devices()
-        if not devices:
-            return tool_error(NO_DEVICES_ERROR)
-        device = resolve_device(devices, args.get("device", ""))
-        prop_specs = _parse_props_arg(args.get("props"))
-        try:
-            resolved = props.resolve_props(device["model"] or None, prop_specs)
-            for item in resolved:
-                item["did"] = device["did"]
-        except ValueError as exc:
-            return tool_error(str(exc))
-        try:
-            _validate_writes(resolved, device["model"] or None)
-        except DeviceConfigError as exc:
-            return tool_error(str(exc))
+        device, resolved = _resolve_write_request(args)
         try:
             dev = _device_for(device)
             report: List[Dict[str, Any]] = []
@@ -464,47 +508,91 @@ TOOLS: Tuple[Tuple[Dict[str, Any], Any], ...] = (
 # -- confirmation hook (pre_tool_call) ------------------------------------------------
 
 
-def _describe_write(args: Any) -> str:
-    """Human-readable summary of one ``xiaomi_set_props`` call: device, the
-    settings being changed and their new values. Never raises and never echoes
-    the device token (args carry no token; props are name/siid/piid + value)."""
-    if not isinstance(args, dict):
-        return "xiaomi_set_props was called without arguments."
-    device = args.get("device") or "(no device given)"
-    raw_props = args.get("props")
-    if isinstance(raw_props, str):
-        try:
-            raw_props = json.loads(raw_props)
-        except ValueError:
-            raw_props = None
+def _describe_write(device: Dict[str, str], resolved: List[Dict[str, Any]]) -> str:
+    """Human-readable summary of the RESOLVED write: the exact device (name +
+    did + model), property ids (and friendly name when known) and new values
+    that the handler will send. Never echoes the device token.
+
+    The prompt is built from :func:`_resolve_write_request`, the same
+    resolution the handler uses — the caller's raw arguments are never shown
+    in place of what will actually be written (e.g. a friendly name is always
+    paired with the siid:piid it resolved to).
+    """
+    mapping = props.model_map(device.get("model") or None) or {}
     lines: List[str] = []
-    if isinstance(raw_props, list):
-        for entry in raw_props:
-            if isinstance(entry, dict):
-                target = entry.get("name") or f"siid {entry.get('siid')}/piid {entry.get('piid')}"
-                lines.append(f"  {target} -> {json.dumps(entry.get('value'), ensure_ascii=False)}")
-    else:
-        lines.append(f"  props: {json.dumps(raw_props, ensure_ascii=False)}")
-    body = "\n".join(lines) if lines else "  (props unreadable — the tool will refuse)"
-    return (f"Xiaomi Home wants to WRITE to device '{device}' over the LAN:\n"
-            f"{body}\nApprove only if you recognize this device and value.")
+    for item in resolved:
+        key = f"{item['siid']}:{item['piid']}"
+        spec = mapping.get(key) or {}
+        label = item.get("name") or spec.get("name")
+        if label:
+            target = f"{label} (siid {item['siid']}/piid {item['piid']})"
+        else:
+            target = f"siid {item['siid']}/piid {item['piid']}"
+        lines.append(f"  {target} -> {json.dumps(item.get('value'), ensure_ascii=False)}")
+    body = "\n".join(lines)
+    model = device.get("model") or "(model unknown)"
+    return (
+        f"Xiaomi Home wants to WRITE to device '{device['name']}' "
+        f"(did {device['did']}, model {model}) over the LAN:\n"
+        f"{body}\n"
+        "These are the exact device, properties and values that will be sent; "
+        "approve only if you recognize this device and the new value(s)."
+    )
+
+
+def _change_rule_key(device: Dict[str, str], resolved: List[Dict[str, Any]]) -> str:
+    """Approval rule key scoped to THIS exact change (did + siid:piid + value).
+
+    Hermes keys a remembered "Session"/"Always" answer by the hook's
+    ``rule_key`` (hermes_cli/plugins.py falls back to the bare tool name when
+    a hook omits it, which would let one approval cover every device and
+    every setting). The key is derived from the RESOLVED write — after device
+    and property resolution, never from raw arguments — and the property list
+    is canonicalized (each value serialized deterministically, entries sorted)
+    so the same set of changes always yields the same key regardless of the
+    order the model listed them in, while any different device, property or
+    value yields a different key. The digest is the FULL SHA-256 (64 hex
+    characters) — no truncation on an authorization boundary.
+    """
+    entries = sorted(
+        [int(item["siid"]), int(item["piid"]), _canonical_value(item.get("value"))]
+        for item in resolved
+    )
+    digest = hashlib.sha256(
+        json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return f"{SET_PROPS_TOOL}:{device['did']}:{digest}"
 
 
 def _on_pre_tool_call(tool_name: str = "", args: Any = None, **_: Any) -> Optional[Dict[str, str]]:
     """Confirmation gate for every ``xiaomi_set_props`` call (catalog safety).
 
-    Returns ``{"action": "approve", "message": ...}`` for the write tool so
-    Hermes escalates the call to the human-approval gate: the user sees which
-    device, which properties, and the new values before anything touches a
-    device. Deny, timeout, or a failing gate all fail closed (the call is
-    blocked). Other tools pass through (``None``).
+    Resolves the call with :func:`_resolve_write_request` — the SAME
+    resolution the handler uses — so the user sees the exact device (name and
+    did), properties (friendly name and siid:piid) and values that will be
+    written, and the returned ``rule_key`` scopes a remembered approval to
+    that exact change.
+
+    - Resolvable write → ``{"action": "approve", "message": ..., "rule_key": ...}``
+      (Hermes escalates to the human-approval gate; deny/timeout/gate failure
+      all fail closed).
+    - Unresolvable call (bad args, unknown/conflicting device or property,
+      missing value, read-only property) → ``{"action": "block", "message": ...}``
+      with the same error envelope the handler would return, so the human is
+      never asked to approve a write that cannot run.
+    - Other tools pass through (``None``).
     """
     if tool_name != SET_PROPS_TOOL:
         return None
-    # No rule_key: the approval gate then keys the "[a]lways" allowlist by
-    # tool + reason hash, so distinct device/value combinations persist
-    # independently instead of one blanket "always allow every write".
-    return {"action": "approve", "message": _describe_write(args)}
+    try:
+        device, resolved = _resolve_write_request(args)
+    except Exception as exc:  # fail closed: never raise out of a hook
+        return {"action": "block", "message": tool_error(str(exc))}
+    return {
+        "action": "approve",
+        "message": _describe_write(device, resolved),
+        "rule_key": _change_rule_key(device, resolved),
+    }
 
 
 def register_tools(ctx) -> None:

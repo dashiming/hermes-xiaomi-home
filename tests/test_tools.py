@@ -296,8 +296,9 @@ def test_get_props_missing_device_errors(configured, fake_transport):
 
 # -- pre_tool_call confirmation hook -------------------------------------------------
 
-def test_hook_approves_set_props_with_device_and_values():
-    """approve directive: device, property and new value shown to the gate."""
+
+def test_hook_approves_set_props_with_device_and_values(configured):
+    """approve directive: resolved device, property and new value shown to the gate."""
     directive = tools._on_pre_tool_call(
         tool_name="xiaomi_set_props",
         args={"device": "Bedroom Plug", "props": [{"name": "on", "value": False}]})
@@ -305,12 +306,29 @@ def test_hook_approves_set_props_with_device_and_values():
     assert directive["action"] == "approve"
     message = directive["message"]
     assert "Bedroom Plug" in message
+    assert "123456" in message  # the resolved did, not just the supplied name
     assert "on" in message
+    assert "siid 2/piid 1" in message  # the siid:piid it resolves to
     assert "false" in message  # JSON-rendered new value
     assert "Xiaomi" in message
+    assert "rule_key" in directive
 
 
-def test_hook_approve_handles_string_props_and_missing_value():
+def test_hook_prompt_shows_resolved_ids_for_explicit_siid_piid(configured):
+    """siid/piid input: the prompt names the property that will actually be written."""
+    directive = tools._on_pre_tool_call(
+        tool_name="xiaomi_set_props",
+        args={"device": "Bedroom Plug",
+              "props": [{"siid": 2, "piid": 1, "value": True}]})
+    assert directive["action"] == "approve"
+    message = directive["message"]
+    assert "on (siid 2/piid 1)" in message  # resolved label from the model map
+    assert "'Bedroom Plug' (did 123456" in message
+    assert "true" in message
+
+
+def test_hook_approve_handles_string_props(configured):
+    """Props passed as a JSON string resolve like a list (unknown model)."""
     directive = tools._on_pre_tool_call(
         tool_name="xiaomi_set_props",
         args={"device": "Air Purifier",
@@ -318,10 +336,163 @@ def test_hook_approve_handles_string_props_and_missing_value():
     assert directive["action"] == "approve"
     assert "siid 1/piid 2" in directive["message"]
     assert "800" in directive["message"]
-    # A value-less entry still reaches the gate; the handler refuses it.
+
+
+def test_hook_blocks_calls_the_handler_would_refuse(configured):
+    """A value-less write or a read-only property is refused by the hook with
+    the handler's error envelope — the human is never asked to approve a write
+    that cannot run."""
+    no_value = tools._on_pre_tool_call(
+        tool_name="xiaomi_set_props",
+        args={"device": "Bedroom Plug", "props": [{"name": "on"}]})
+    assert no_value["action"] == "block"
+    assert "no value" in json.loads(no_value["message"])["error"]
+
+    read_only = tools._on_pre_tool_call(
+        tool_name="xiaomi_set_props",
+        args={"device": "Bedroom Plug", "props": [{"name": "voltage", "value": 1.0}]})
+    assert read_only["action"] == "block"
+    assert "read-only" in json.loads(read_only["message"])["error"]
+
+
+def test_hook_blocks_unresolvable_calls_with_same_error_as_handler(configured):
+    """Unknown device / unknown property: hook blocks, and the handler returns
+    the same refusal."""
+    cases = [
+        {"device": "Ghost", "props": [{"name": "on", "value": True}]},
+        {"device": "Bedroom Plug", "props": [{"name": "humidity", "value": 1}]},
+        {"device": "Bedroom Plug", "props": [{"siid": 2, "value": True}]},
+    ]
+    for args in cases:
+        directive = tools._on_pre_tool_call(tool_name="xiaomi_set_props", args=args)
+        assert directive["action"] == "block", args
+        blocked = json.loads(directive["message"])["error"]
+        handled = json.loads(tools._handle_set_props(args))["error"]
+        assert blocked == handled, args
+
+
+def test_hook_rejects_conflicting_name_and_siid_piid(configured, fake_transport):
+    """name 'on' with ids 2:6 (temperature) is a conflict: the hook blocks and
+    the handler refuses — it never silently writes 2:6 while showing a name."""
+    created = fake_transport()
+    args = {"device": "Bedroom Plug",
+            "props": [{"name": "on", "siid": 2, "piid": 6, "value": 123}]}
+    directive = tools._on_pre_tool_call(tool_name="xiaomi_set_props", args=args)
+    assert directive["action"] == "block"
+    error = json.loads(directive["message"])["error"]
+    assert "conflict" in error and "on" in error and "siid 2/piid 6" in error
+    handled = json.loads(tools._handle_set_props(args))
+    assert "error" in handled and handled["error"] == error
+    assert created == []  # nothing was sent to any device
+
+
+def test_hook_accepts_consistent_name_and_siid_piid(configured):
+    """Consistent name + ids are accepted and shown as the canonical property."""
     directive = tools._on_pre_tool_call(
-        tool_name="xiaomi_set_props", args={"device": "x", "props": [{"name": "on"}]})
+        tool_name="xiaomi_set_props",
+        args={"device": "Bedroom Plug",
+              "props": [{"name": "on", "siid": 2, "piid": 1, "value": True}]})
     assert directive["action"] == "approve"
+    assert "on (siid 2/piid 1)" in directive["message"]
+
+
+def test_hook_blocks_both_name_and_ids_on_unknown_model(configured):
+    """Unknown model has no property map: a name cannot be verified against ids,
+    so both-at-once is refused instead of trusting the ids silently."""
+    directive = tools._on_pre_tool_call(
+        tool_name="xiaomi_set_props",
+        args={"device": "Air Purifier",
+              "props": [{"name": "on", "siid": 1, "piid": 2, "value": 800}]})
+    assert directive["action"] == "block"
+    error = json.loads(directive["message"])["error"]
+    assert "no property map" in error
+
+
+def test_hook_rule_key_is_scoped_to_the_exact_change(configured):
+    """rule_key must differ per device / property / value, and stay stable for
+    the same change — a remembered Session/Always answer covers only that change."""
+    def key(device, props):
+        d = tools._on_pre_tool_call(
+            tool_name="xiaomi_set_props", args={"device": device, "props": props})
+        assert d["action"] == "approve"
+        return d["rule_key"]
+
+    base = key("Bedroom Plug", [{"name": "on", "value": True}])
+    assert base == key("Bedroom Plug", [{"name": "on", "value": True}])
+    assert base.startswith("xiaomi_set_props:123456:")
+    assert key("Bedroom Plug", [{"name": "on", "value": False}]) != base  # value
+    assert key("Bedroom Plug", [{"name": "indicator_light_on", "value": True}]) != base  # property
+    assert key("Air Purifier", [{"siid": 1, "piid": 2, "value": 800}]) != base  # device
+    # name-based and id-based forms of the SAME write share one rule key.
+    assert base == key("Bedroom Plug", [{"siid": 2, "piid": 1, "value": True}])
+
+
+def test_hook_rule_key_is_order_independent(configured):
+    """Same set of changes listed in a different order → identical rule_key
+    (canonicalized/sorted hash; input order carries no hidden meaning)."""
+    first = tools._on_pre_tool_call(tool_name="xiaomi_set_props", args={
+        "device": "Bedroom Plug",
+        "props": [{"name": "on", "value": True},
+                  {"name": "indicator_light_on", "value": False}]})
+    second = tools._on_pre_tool_call(tool_name="xiaomi_set_props", args={
+        "device": "Bedroom Plug",
+        "props": [{"name": "indicator_light_on", "value": False},
+                  {"name": "on", "value": True}]})
+    assert first["action"] == "approve" and second["action"] == "approve"
+    assert first["rule_key"] == second["rule_key"]
+
+
+def test_hook_rule_key_format_and_coverage(configured):
+    """The key is xiaomi_set_props:<did>:<full 64-hex SHA-256> and covers EVERY
+    property and value in the batch — changing only the second value changes the key."""
+    import re
+    directive = tools._on_pre_tool_call(tool_name="xiaomi_set_props", args={
+        "device": "Bedroom Plug",
+        "props": [{"name": "on", "value": True},
+                  {"name": "indicator_light_on", "value": False}]})
+    assert re.fullmatch(r"xiaomi_set_props:123456:[0-9a-f]{64}", directive["rule_key"])
+    changed_second = tools._on_pre_tool_call(tool_name="xiaomi_set_props", args={
+        "device": "Bedroom Plug",
+        "props": [{"name": "on", "value": True},
+                  {"name": "indicator_light_on", "value": True}]})
+    assert changed_second["rule_key"] != directive["rule_key"]
+    # A single-property write is not the same change as a two-property batch.
+    single = tools._on_pre_tool_call(tool_name="xiaomi_set_props", args={
+        "device": "Bedroom Plug", "props": [{"name": "on", "value": True}]})
+    assert single["rule_key"] != directive["rule_key"]
+
+
+def test_hook_rejects_values_that_cannot_be_canonically_serialized(configured, fake_transport):
+    """NaN/Infinity and non-JSON-serializable values are refused (no default=str
+    fallback) by the hook and the handler — nothing reaches a device and no
+    rule_key is ever derived from a coerced value."""
+    created = fake_transport()
+    for bad_value in (float("nan"), float("inf"), object()):
+        args = {"device": "Bedroom Plug", "props": [{"name": "on", "value": bad_value}]}
+        directive = tools._on_pre_tool_call(tool_name="xiaomi_set_props", args=args)
+        assert directive["action"] == "block", bad_value
+        assert "rule_key" not in directive
+        error = json.loads(directive["message"])["error"]
+        assert "deterministically" in error
+        handled = json.loads(tools._handle_set_props(args))
+        assert "error" in handled and handled["error"] == error
+    assert created == []
+
+
+def test_hook_rejects_duplicate_properties_in_one_write(configured, fake_transport):
+    """The same property twice in one batch (even by name vs ids) is refused
+    as ambiguous — the hook blocks and the handler returns the same error."""
+    created = fake_transport()
+    args = {"device": "Bedroom Plug",
+            "props": [{"name": "on", "value": True},
+                      {"siid": 2, "piid": 1, "value": False}]}
+    directive = tools._on_pre_tool_call(tool_name="xiaomi_set_props", args=args)
+    assert directive["action"] == "block"
+    error = json.loads(directive["message"])["error"]
+    assert "duplicate" in error and "siid 2/piid 1" in error
+    handled = json.loads(tools._handle_set_props(args))
+    assert "error" in handled and handled["error"] == error
+    assert created == []  # nothing reached any device
 
 
 def test_hook_lets_other_tools_through():
@@ -330,15 +501,16 @@ def test_hook_lets_other_tools_through():
         assert tools._on_pre_tool_call(tool_name=name, args={}) is None
 
 
-def test_hook_tolerates_malformed_args():
-    """Never raises — a hook failure must not break the dispatch path."""
+def test_hook_tolerates_malformed_args(configured):
+    """Never raises — malformed args are blocked with the handler's error shape."""
     for args in (None, {}, "not a dict", {"device": None},
                  {"props": "broken json"}, {"props": [{"name": "on"}]}):
         directive = tools._on_pre_tool_call(tool_name="xiaomi_set_props", args=args)
-        assert directive["action"] == "approve"
+        assert directive["action"] == "block", args
+        assert "error" in json.loads(directive["message"])
 
 
-def test_hook_callback_accepts_hook_kwargs():
+def test_hook_callback_accepts_hook_kwargs(configured):
     """Hermes dispatches pre_tool_call with task/session ids — the callback
     must tolerate them (and return the approve directive)."""
     directive = tools._on_pre_tool_call(
@@ -346,6 +518,7 @@ def test_hook_callback_accepts_hook_kwargs():
                                             "props": [{"name": "on", "value": True}]},
         task_id="t1", session_id="s1", tool_call_id="c1", turn_id="r1")
     assert directive["action"] == "approve"
+    assert directive["rule_key"].startswith("xiaomi_set_props:123456:")
 
 
 def _stub_approval_gate(monkeypatch, approved, message=""):
@@ -378,7 +551,7 @@ def _dispatch_xiaomi_set_props(monkeypatch):
         manager._hooks["pre_tool_call"].remove(tools._on_pre_tool_call)
 
 
-def test_hook_approval_denial_blocks_the_write(monkeypatch):
+def test_hook_approval_denial_blocks_the_write(monkeypatch, configured):
     """Deny path, end-to-end through the real Hermes directive dispatcher:
     the hook's ``approve`` directive is escalated to the approval gate; when
     the gate denies, the call is blocked (fail closed) and never reaches the
@@ -389,7 +562,7 @@ def test_hook_approval_denial_blocks_the_write(monkeypatch):
     assert "denied" in block_message
 
 
-def test_hook_approval_grant_lets_the_write_through(monkeypatch):
+def test_hook_approval_grant_lets_the_write_through(monkeypatch, configured):
     """Approve path: when the gate approves, the directive resolves to no
     block message and the call proceeds to the handler."""
     _stub_approval_gate(monkeypatch, approved=True)
