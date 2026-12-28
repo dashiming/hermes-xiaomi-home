@@ -108,6 +108,12 @@ If you obtain tokens via the Home Assistant xiaomi_home cloud API yourself, thes
 
 xiaomi-home 是 Hermes Agent 的小米米家直控插件：通过局域网（MIoT 协议，python-miio 传输）直接读取和控制米家设备，设备 token 由用户自行导入，运行时不需要云端、不需要 Home Assistant。**所有写入操作（xiaomi_set_props）都会先通过 pre_tool_call hook 升级到用户审批门控**：hook 用与工具完全相同的解析逻辑，展示真正会写入的设备（名称 + did）、属性（名称 + siid/piid）和新值；`rule_key` 是该次变更的指纹：解析后的属性列表会规范化（排序、值按严格 JSON 确定性序列化，NaN / 不可 JSON 序列化的值直接拒绝）并用完整 SHA-256（64 位十六进制）做摘要，所以 `did + [siid, piid, value]…` 无论输入顺序如何都得到同一个 key，而不同设备、属性或值得到不同 key；「本次会话/始终允许」只覆盖这一项具体变更，其它写入会重新询问。工具会拒绝的调用（未知/冲突的设备或属性、name 与 siid/piid 不一致、同一批次里重复列出同一属性、缺少 value、只读属性）由 hook 直接拦截并返回同样的错误，不会让人去批准一个根本不会执行的写入；只读属性和缺少 value 的写入一律拒绝，设备名或 did 必须精确匹配。语音/音箱功能请使用配套的 xiaoai-speaker 插件。所有写入路径都必须经过 `_resolve_write_request()` 并返回同样的变更级 `rule_key`（没有第二条写入入口）。python-miio 在 DEBUG 级别会打印原始请求/响应帧（miIO.info 响应会回显 token），本插件在每次设备操作期间把 `miio` logger 临时提到 INFO 并在结束后恢复，避免 Hermes `--verbose` 日志泄露 token/原始响应。本插件为非官方项目，与小米公司无关。
 
+
+## Project files
+
+- [CHANGELOG.md](CHANGELOG.md) — release history.
+- [SECURITY.md](SECURITY.md) — how to report a vulnerability privately.
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
