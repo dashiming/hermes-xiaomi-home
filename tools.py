@@ -352,7 +352,7 @@ def _handle_get_props(args: dict, **kwargs) -> str:
         devices = load_devices()
         if not devices:
             return tool_error(NO_DEVICES_ERROR)
-        device = _authorized_device(devices, args.get("device", ""))
+        device = _authorized_device(devices, args.get("device_ref") or args.get("device") or "")
         prop_specs = _parse_props_arg(args.get("props"))
         try:
             resolved = props.resolve_props(device["model"] or None, prop_specs)
@@ -426,11 +426,11 @@ def _resolve_write_request(args: Any) -> Tuple[Dict[str, str], List[Dict[str, An
     require_permission(SET_PROPS_TOOL, _permissions_setting())
     if not isinstance(args, dict):
         raise DeviceConfigError(
-            "xiaomi_set_props arguments must be an object with 'device' and 'props'")
+            "xiaomi_set_props arguments must be an object with 'device_ref' and 'props'")
     devices = load_devices()
     if not devices:
         raise DeviceConfigError(NO_DEVICES_ERROR)
-    device = _authorized_device(devices, args.get("device", ""))
+    device = _authorized_device(devices, args.get("device_ref") or args.get("device") or "")
     prop_specs = _parse_props_arg(args.get("props"))
     try:
         resolved = props.resolve_props(device["model"] or None, prop_specs)
@@ -534,7 +534,7 @@ def _handle_device_info(args: dict, **kwargs) -> str:
         devices = load_devices()
         if not devices:
             return tool_error(NO_DEVICES_ERROR)
-        device = _authorized_device(devices, args.get("device", ""))
+        device = _authorized_device(devices, args.get("device_ref") or args.get("device") or "")
         try:
             dev = _device_for(device)
             info = lan.device_info(dev)
@@ -607,10 +607,10 @@ XIAOMI_GET_PROPS_SCHEMA: Dict[str, Any] = {
     "parameters": {
         "type": "object",
         "properties": {
-            "device": DEVICE_REF_PROPERTY,
+            "device_ref": DEVICE_REF_PROPERTY,
             "props": PROPS_PROPERTY,
         },
-        "required": ["device", "props"],
+        "required": ["device_ref", "props"],
     },
 }
 
@@ -627,7 +627,7 @@ XIAOMI_SET_PROPS_SCHEMA: Dict[str, Any] = {
     "parameters": {
         "type": "object",
         "properties": {
-            "device": DEVICE_REF_PROPERTY,
+            "device_ref": DEVICE_REF_PROPERTY,
             "props": {
                 "type": "array",
                 "items": {"type": "object"},
@@ -644,7 +644,7 @@ XIAOMI_SET_PROPS_SCHEMA: Dict[str, Any] = {
                                "reusing a key for a different write is refused.",
             },
         },
-        "required": ["device", "props"],
+        "required": ["device_ref", "props"],
     },
 }
 
@@ -657,8 +657,8 @@ XIAOMI_DEVICE_INFO_SCHEMA: Dict[str, Any] = {
         "token and is discarded; only whitelisted fields are returned."),
     "parameters": {
         "type": "object",
-        "properties": {"device": DEVICE_REF_PROPERTY},
-        "required": ["device"],
+        "properties": {"device_ref": DEVICE_REF_PROPERTY},
+        "required": ["device_ref"],
     },
 }
 
@@ -805,8 +805,11 @@ def _audit_event(tool_name: str, args: Any, payload: Dict[str, Any],
     event: Dict[str, Any] = {"event": "tool_call", "tool": tool_name,
                              "action": _ACTION_BY_TOOL.get(tool_name, "unknown")}
     if isinstance(args, dict):
-        if args.get("device") is not None:
-            event["device_ref"] = str(args.get("device"))[:80]
+        _ref = args.get("device_ref")
+        if _ref is None:
+            _ref = args.get("device")  # legacy parameter name (pre-rename callers)
+        if _ref is not None:
+            event["device_ref"] = str(_ref)[:80]
         if tool_name == SET_PROPS_TOOL:
             event["request_sha256"] = _fingerprint(args.get("props"))
             if args.get("idempotency_key") is not None:

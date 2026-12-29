@@ -72,25 +72,30 @@ A non-secret metadata cache (name/model/ip/last-seen/health) lives in the plugin
 
 ## Tool reference
 
+> Note: the device parameter is named `device_ref`, not `device` — the Hermes
+> gateway reserves the `device` argument key for its own agent/user routing,
+> so a plugin parameter named `device` would never reach the handler through
+> the gateway. Handlers still accept a legacy `device` key for direct callers.
+
 ### `xiaomi_devices`
 Params: `health_check` (boolean, default `false`).
 
 Returns `{count, devices: [{name, did, ip, model, capabilities}]}`. With `health_check: true`, each device gets a `{online, latency_ms, fw_ver, error}` probe result. Device capabilities are described per model — this plugin never assumes a uniform interface.
 
 ### `xiaomi_get_props`
-Params: `device` (name or did), `props` (array).
+Params: `device_ref` (name or did), `props` (array).
 
 Each prop entry is either `{"name": "on"}` (friendly name, known models only) or `{"siid": 2, "piid": 1}` (explicit MIoT ids, any model). Returns `{device, did, results: [{did, siid, piid, value, code, name?}]}` — `code: 0` means the device accepted the read. Read-only.
 
 Known-model map for `chuangmi.plug.212a01` (field-verified): `on` (2:1, rw), `temperature` (2:6), `indicator_light_on` (3:1), `on_duration` (4:1), `off_duration` (4:2), `countdown` (4:3), `task_switch` (4:4), `switch_toggle` (4:6), `power_consumption` (5:1), `electric_current` (5:2), `voltage` (5:3), `electric_power` (5:6), `surge_power` (5:7), `switch_event` (6:1, notify), `power_enable` (7:1), `over_power` (7:2), `over_power_limit` (8:1, notify).
 
 ### `xiaomi_set_props`
-Params: `device` (exact name or did), `props` (array of `{"name"|"siid"+"piid", "value"}`).
+Params: `device_ref` (exact name or did), `props` (array of `{"name"|"siid"+"piid", "value"}`).
 
 **Safety:** every `xiaomi_set_props` call passes a `pre_tool_call` hook that resolves the call exactly like the tool does and returns `{"action": "approve", "message": ..., "rule_key": ...}` — Hermes escalates the call to the **human-approval gate** before execution, showing the resolved device (name and did), properties (friendly name plus the siid/piid it resolves to) and the values that will actually be sent. The `rule_key` is a fingerprint of that exact change — the resolved property list is canonicalized (sorted; each value serialized deterministically as strict JSON, NaN / non-JSON-serializable values are refused) and hashed with a full SHA-256 digest (64 hex characters), so `did + [siid, piid, value]…` in any input order maps to the same key while a different device, property or value maps to a different key. A remembered **Session**/**Always** answer therefore covers only that same change — any other write asks again. A call the tool would refuse (unknown/ambiguous device or property, a name that conflicts with the siid/piid given alongside it, the same property listed twice in one batch, a missing `value`, a read-only/notify-only property) is blocked by the hook with the same error envelope, so nobody is asked to approve a write that cannot run. Denying, timing out, or an approval-gate failure refuses the write (fail closed). The tool resolves devices by exact name or did only — a partial name never matches, and a friendly name paired with conflicting numeric ids is refused (never silently resolved by ids). Any future write feature must go through the same mandatory resolution entry (`_resolve_write_request()`) and return the same change-scoped `rule_key` — there is no second write path. Prefer single-property writes — this tool sends each write as its own single-property RPC. The report shows `old → new` per property plus the device's acceptance `code`.
 
 ### `xiaomi_device_info`
-Params: `device`.
+Params: `device_ref`.
 
 One-probe latency diagnostic: `{info: {model, fw_ver, hw_ver, miio_ver, online, latency_ms}}`. The raw miIO.info reply is discarded (it echoes the token); only whitelisted fields are returned.
 
