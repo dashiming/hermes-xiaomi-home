@@ -11,7 +11,7 @@ requires_hermes: ">=0.21.5"
 docs_url: https://github.com/dashiming/hermes-xiaomi-home/blob/802a3e2ad42018960fb6bebdc18fd25dd13f3c5c/README.md
 platforms: [linux, macos, windows]
 known_issues:
-  - "Device token import required: tokenless LAN discovery is impossible on current firmware (unauthenticated miIO.info is rejected; miio:discover gets no responses). Users obtain tokens via their own tools."
+  - "Device token import required: many current firmwares ignore unauthenticated LAN discovery (hello/mDNS get no responses; unauthenticated miIO.info is rejected), but token-authenticated LAN commands work normally once the device IP is known — the router's DHCP client list is the reliable IP source. Users obtain tokens via their own tools."
   - "String-did devices (cameras 'yunyi....', TVs 'mitv....') cannot be addressed by MIoT LAN packets (u64 did field) — out of LAN scope."
   - "Speaker miot-RPC over the legacy transport is unresponsive (LX06) or rejects the handshake (LX05) — use the xiaoai-speaker plugin (MiNA) for speaker control."
   - "Only chuangmi.plug.212a01 has a field-verified property map; other models use explicit siid/piid passthrough."

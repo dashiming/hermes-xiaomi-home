@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `xiaomi_devices_json` validation is now per-entry: an entry missing `did`/`token`/`ip` (or a non-object entry) is skipped and reported by `xiaomi_devices` as `skipped: [{index, reason}]` — field names only, values never echoed — instead of rejecting the whole list. JSON-level breakage (malformed JSON, non-array) stays fail-closed. New `load_devices_with_report()`; `load_devices()` becomes a lenient wrapper, so the get/set/info handlers are unchanged (skipped devices simply never resolve).
+- README: token/IP onboarding notes — many current firmwares ignore unauthenticated discovery, but authenticated LAN commands work once `token`+`ip` are known (router DHCP client list is the reliable IP source).
+- `known_issues`: refined the token-import entry with the field-verified distinction (discovery ignored ≠ control blocked).
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

@@ -166,13 +166,10 @@ def test_load_devices_default_name_is_did(monkeypatch):
 @pytest.mark.parametrize("raw,fragment", [
     ("{not json", "not valid JSON"),
     (json.dumps({"a": 1}), "JSON array"),
-    (json.dumps([42]), "must be an object"),
-    (json.dumps([{"name": "x"}]), "'did' is missing"),
-    (json.dumps([{"did": "1", "token": "t"}]), "'ip' is missing"),
-    (json.dumps([{"did": "1", "token": "", "ip": "1.2.3.4"}]), "missing or empty"),
 ])
-def test_malformed_config_errors_without_echoing_secrets(monkeypatch, raw, fragment):
-    secret_token = "SUPER-SECRET-TOKEN-VALUE"
+def test_json_level_config_errors_without_echoing_secrets(monkeypatch, raw, fragment):
+    """A broken secret (not JSON / not an array) stays fail-closed."""
+    secret_token = "***"
     raw_with_token = raw.replace("TOKEN_PLACEHOLDER", secret_token)
     monkeypatch.setattr(tools, "_secret", lambda name: raw_with_token)
     with pytest.raises(tools.DeviceConfigError) as excinfo:
@@ -180,6 +177,27 @@ def test_malformed_config_errors_without_echoing_secrets(monkeypatch, raw, fragm
     message = str(excinfo.value)
     assert fragment in message
     assert secret_token not in message
+
+
+@pytest.mark.parametrize("raw,fragment", [
+    (json.dumps([42]), "must be an object"),
+    (json.dumps([{"name": "x"}]), "'did' is missing"),
+    (json.dumps([{"did": "1", "token": "t"}]), "'ip' is missing"),
+    (json.dumps([{"did": "1", "token": "", "ip": "1.2.3.4"}]), "missing or empty"),
+])
+def test_entry_level_config_errors_skip_without_echoing_secrets(monkeypatch, raw, fragment):
+    """One malformed entry no longer dooms the whole list: it is skipped with
+    an indexed, value-free reason, and the lenient wrapper stays quiet."""
+    secret_token = "***"
+    raw_with_token = raw.replace("TOKEN_PLACEHOLDER", secret_token)
+    monkeypatch.setattr(tools, "_secret", lambda name: raw_with_token)
+    devices, skipped = tools.load_devices_with_report()
+    assert devices == []
+    assert len(skipped) == 1
+    assert skipped[0]["index"] == 0
+    assert fragment in skipped[0]["reason"]
+    assert secret_token not in skipped[0]["reason"]
+    assert tools.load_devices() == []
 
 
 def test_numeric_did_accepted(monkeypatch):

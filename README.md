@@ -50,6 +50,24 @@ Field notes:
 - `ip` — the device's LAN address. IPs change with DHCP leases; re-import with an updated IP when a device moves.
 - `model` — optional; enables friendly property names for known models.
 
+### Finding tokens and IPs
+
+- **Token** — many current Xiaomi firmwares ignore unauthenticated LAN
+  discovery (hello broadcasts and mDNS probes get no responses), so tokens
+  cannot be harvested off the network. Extract them with your own tooling
+  (e.g. your own Home Assistant xiaomi_home integration session, or a
+  community token extractor you trust with your account).
+- **IP** — your router's DHCP client list is the reliable source. The device
+  does not need to answer discovery: once `token` + `ip` are known, the
+  plugin's authenticated LAN commands work directly.
+
+Entries missing `did`/`token`/`ip` (or entries that are not objects) are
+**skipped individually** instead of invalidating the whole list —
+`xiaomi_devices` reports each skip as `skipped: [{index, reason}]`, naming
+the field only, never its value. Fix the entry, re-save the secret, done.
+A malformed secret as a whole (not valid JSON / not an array) still fails
+closed with a token-free error.
+
 A non-secret metadata cache (name/model/ip/last-seen/health) lives in the plugin data dir with `0700`/`0600` permissions. The secret config remains the source of truth.
 
 ## Tool reference

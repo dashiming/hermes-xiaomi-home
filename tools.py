@@ -184,15 +184,22 @@ def _normalize_entry(raw: Any, index: int) -> Dict[str, str]:
     return out
 
 
-def load_devices() -> List[Dict[str, str]]:
-    """Parse the imported-device list from the secret config.
+def load_devices_with_report() -> tuple[List[Dict[str, str]], List[Dict[str, Any]]]:
+    """Parse the imported-device list; invalid entries are skipped, not fatal.
 
-    Raises DeviceConfigError with a clear, token-free message on malformed
-    input; returns [] when no devices are configured.
+    Config-level breakage (not valid JSON, not an array) still raises
+    DeviceConfigError — the secret itself is broken and per-entry skipping
+    cannot help. Entry-level defects (a missing/empty did/token/ip, a
+    non-object entry) are skipped one by one and reported as
+    ``{"index": i, "reason": ...}`` so one typo no longer invalidates the
+    whole list. Reasons name the index and field only; values are never
+    echoed.
+
+    Returns ``(valid_devices, skipped_entries)``.
     """
     raw = _secret("XIAOMI_DEVICES_JSON")
     if not raw:
-        return []
+        return [], []
     try:
         data = json.loads(raw)
     except ValueError as exc:
@@ -205,9 +212,26 @@ def load_devices() -> List[Dict[str, str]]:
         raise DeviceConfigError(
             "xiaomi_devices_json must be a JSON array of device objects "
             '[{"name":...,"did":...,"token":...,"ip":...,"model":...}]')
-    if not data:
-        return []
-    return [_normalize_entry(entry, i) for i, entry in enumerate(data)]
+    devices: List[Dict[str, str]] = []
+    skipped: List[Dict[str, Any]] = []
+    for i, entry in enumerate(data):
+        try:
+            devices.append(_normalize_entry(entry, i))
+        except DeviceConfigError as exc:
+            skipped.append({"index": i, "reason": str(exc)})
+    return devices, skipped
+
+
+def load_devices() -> List[Dict[str, str]]:
+    """Parse the imported-device list from the secret config (valid entries).
+
+    Invalid entries are skipped rather than fatal; callers that must surface
+    why a device is missing (``xiaomi_devices``) use
+    :func:`load_devices_with_report` instead. Raises DeviceConfigError on
+    JSON-level breakage; returns [] when no devices are configured.
+    """
+    devices, _ = load_devices_with_report()
+    return devices
 
 
 def resolve_device(devices: List[Dict[str, str]], reference: str) -> Dict[str, str]:
@@ -264,8 +288,17 @@ def _parse_props_arg(raw: Any) -> List[Dict[str, Any]]:
 def _handle_devices(args: dict, **kwargs) -> str:
     try:
         require_permission("xiaomi_devices", _permissions_setting())
-        devices = load_devices()
+        devices, skipped = load_devices_with_report()
         if not devices:
+            if skipped:
+                detail = "; ".join(f"entry #{s['index']}: {s['reason']}"
+                                   for s in skipped[:5])
+                if len(skipped) > 5:
+                    detail += f" (+{len(skipped) - 5} more)"
+                return tool_error(
+                    f"No usable Xiaomi devices — all {len(skipped)} imported "
+                    f"entries failed validation: {detail}. Fix xiaomi_devices_json "
+                    "(device values are never echoed).")
             return tool_error(NO_DEVICES_ERROR)
         allowlist = _allowed_devices_setting()
         permitted = filter_allowed(devices, allowlist)
@@ -304,6 +337,8 @@ def _handle_devices(args: dict, **kwargs) -> str:
                                    "health_checked": health_check}
         if allowlist:
             payload["allowlist_filtered"] = True
+        if skipped:
+            payload["skipped"] = skipped
         return tool_ok(payload)
     except (DeviceConfigError, PermissionDenied) as exc:
         return tool_error(str(exc))
